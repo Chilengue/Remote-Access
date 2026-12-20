@@ -1,0 +1,33 @@
+[package]
+name = "remote-access"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ra-core = { path = "../core" }
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+raw-window-handle = "0.6"
+rfd = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zune-jpeg = "0.4"
+
+[dependencies.windows]
+version = "0.61"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Security_Cryptography",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+remote-access-server = { path = "../server" }

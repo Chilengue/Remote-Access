@@ -1,0 +1,12 @@
+[package]
+name = "ra-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+snow = "0.9"

@@ -1,0 +1,7 @@
+[package]
+name = "remote-access-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ra-core = { path = "../core" }

@@ -1,0 +1,5 @@
+# Inclui o próprio linker: não exige Visual Studio nem Windows SDK.
+# O dlltool é preparado por `preparar.ps1` a partir do llvm-tools.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+components = ["llvm-tools"]
