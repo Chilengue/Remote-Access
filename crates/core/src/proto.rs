@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Permissões separadas (SEG-03). Quem decide é sempre o computador remoto.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,10 +11,13 @@ pub struct Perms {
     pub chat: bool,
     /// Texto copiado num lado pode ser colado no outro.
     pub clipboard: bool,
+    /// Ver as pastas do computador remoto, descarregar ficheiros e pôr lá ficheiros.
+    /// Só tem efeito com `files`.
+    pub browse: bool,
 }
 
 impl Perms {
-    pub const ALL: Perms = Perms { view: true, control: true, files: true, chat: true, clipboard: true };
+    pub const ALL: Perms = Perms { view: true, control: true, files: true, chat: true, clipboard: true, browse: true };
     pub fn and(self, o: Perms) -> Perms {
         Perms {
             view: self.view && o.view,
@@ -22,6 +25,7 @@ impl Perms {
             files: self.files && o.files,
             chat: self.chat && o.chat,
             clipboard: self.clipboard && o.clipboard,
+            browse: self.browse && o.browse,
         }
     }
 }
@@ -98,9 +102,30 @@ pub enum Msg {
         data: Vec<u8>,
     },
     FileAck { id: u32, received: u64 },
+    /// Técnico: pôr um ficheiro nesta pasta do computador remoto (precisa de `browse`).
+    FilePut { id: u32, name: String, size: u64, dir: String },
+    /// Técnico: pedir este ficheiro do computador remoto (precisa de `browse`).
+    FileGet { id: u32, path: String },
+    /// Técnico: conteúdo de uma pasta; vazio = unidades e pastas habituais.
+    ListDir { req: u32, path: String },
+    Dir { req: u32, path: String, entries: Vec<DirEntry>, error: Option<String> },
+    /// Técnico: pedir mais permissões. Quem decide é sempre o computador remoto.
+    Ask(Perms),
     Ping(u64),
     Pong(u64),
     Bye,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DirEntry {
+    /// Nome dentro da pasta; na lista inicial, o caminho completo.
+    pub name: String,
+    /// Nome a mostrar, se for diferente (ex.: «Documentos»).
+    pub label: String,
+    pub dir: bool,
+    pub size: u64,
+    /// Segundos desde 1970.
+    pub modified: u64,
 }
 
 /// Mensagens com o servidor de ID/relay.

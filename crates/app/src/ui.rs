@@ -3,11 +3,12 @@
 use eframe::egui::{self, *};
 use ra_core::format_id;
 use ra_core::secure::{fingerprint, key_digest};
-use ra_core::proto::{self, Input, Perms, Quality};
+use ra_core::proto::{self, DirEntry, Input, Perms, Quality};
 use remote_access::config::{Config, Entry, Known};
 use remote_access::net::{Engine, Event, Online, Phase, Request};
 use remote_access::session::{FileState, Patch, Session, SessionEvent, Transfer, MAX_CHAT};
-use remote_access::win;
+use remote_access::{files, win};
+use std::collections::BTreeSet;
 use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -66,6 +67,74 @@ struct Live {
     at: Option<(u16, u16)>,
     wheel: Vec2,
     small: bool,
+    /// Técnico: explorador de ficheiros em vez do ecrã.
+    explorer: bool,
+    local: Pane,
+    remote: Pane,
+    /// Técnico: já pediu para explorar e espera resposta.
+    asked: bool,
+    /// Último aviso do explorador.
+    note: Option<String>,
+    /// Computador remoto: permissões pedidas pelo técnico.
+    ask: Option<Perms>,
+    /// Computador remoto: última pasta aberta pelo técnico.
+    seen: Option<String>,
+}
+
+/// Um lado do explorador.
+#[derive(Default)]
+struct Pane {
+    path: String,
+    entries: Vec<DirEntry>,
+    error: Option<String>,
+    sel: BTreeSet<String>,
+    req: u32,
+    loading: bool,
+    loaded: bool,
+}
+
+impl Pane {
+    fn child(&self, name: &str) -> String {
+        match &self.path {
+            p if p.is_empty() => name.into(),
+            p if p.ends_with('\\') => format!("{p}{name}"),
+            p => format!("{p}\\{name}"),
+        }
+    }
+    fn parent(&self) -> String {
+        std::path::Path::new(&self.path).parent().map(|p| p.display().to_string()).unwrap_or_default()
+    }
+    /// Nome da pasta atual como aparece ao utilizador.
+    fn title(&self) -> String {
+        if self.path.is_empty() { "Início".into() } else { self.path.clone() }
+    }
+    fn show(&mut self, path: String, r: Result<Vec<DirEntry>, String>) {
+        self.path = path;
+        self.sel.clear();
+        self.loading = false;
+        self.loaded = true;
+        match r {
+            Ok(v) => (self.entries, self.error) = (v, None),
+            Err(e) => (self.entries, self.error) = (Vec::new(), Some(e)),
+        }
+    }
+    fn open_local(&mut self, path: String) {
+        let r = files::list(&path);
+        self.show(path, r);
+    }
+    /// Ficheiros escolhidos (as pastas ficam de fora).
+    fn chosen(&self) -> Vec<String> {
+        self.entries.iter().filter(|e| !e.dir && self.sel.contains(&e.name)).map(|e| self.child(&e.name)).collect()
+    }
+    fn chosen_dirs(&self) -> usize {
+        self.entries.iter().filter(|e| e.dir && self.sel.contains(&e.name)).count()
+    }
+}
+
+enum PaneAct {
+    Open(String),
+    /// Duplo clique num ficheiro: enviar para o outro lado.
+    Send(String),
 }
 
 pub struct App {
@@ -185,6 +254,10 @@ enum Icon {
     Help,
     Clock,
     Sliders,
+    File,
+    Up,
+    Home,
+    Refresh,
 }
 
 /// Ícones em traço, desenhados em código: nítidos em qualquer escala.
@@ -268,6 +341,25 @@ fn icon(p: &Painter, c: Pos2, s: f32, i: Icon, col: Color32) {
                 p.circle_filled(at(x, y), 0.13 * s, col);
             }
         }
+        Icon::File => {
+            line(&[(-0.32, -0.45), (0.1, -0.45), (0.34, -0.2), (0.34, 0.45), (-0.32, 0.45), (-0.32, -0.45)]);
+            line(&[(0.1, -0.45), (0.1, -0.2), (0.34, -0.2)]);
+        }
+        Icon::Up => {
+            line(&[(0.0, 0.42), (0.0, -0.4)]);
+            line(&[(-0.32, -0.08), (0.0, -0.4), (0.32, -0.08)]);
+        }
+        Icon::Home => {
+            line(&[(-0.46, -0.02), (0.0, -0.44), (0.46, -0.02)]);
+            line(&[(-0.32, -0.14), (-0.32, 0.42), (0.32, 0.42), (0.32, -0.14)]);
+        }
+        Icon::Refresh => {
+            let v: Vec<(f32, f32)> =
+                (0..=14).map(|n| PI * (0.35 + 1.5 * n as f32 / 14.0)).map(|a| (0.4 * a.cos(), 0.4 * a.sin())).collect();
+            line(&v);
+            let (x, y) = v[v.len() - 1];
+            line(&[(x - 0.22, y - 0.02), (x, y), (x + 0.02, y - 0.24)]);
+        }
     }
 }
 
@@ -336,10 +428,16 @@ fn permissions(ui: &mut Ui, p: &mut Perms, want: Perms, live: bool, height: f32)
     switch(ui, &mut p.control, want.control && see, Some(Icon::Mouse), "Controlar rato e teclado", height);
     switch(ui, &mut p.clipboard, want.clipboard, Some(Icon::Copy), "Copiar e colar texto", height)
         .on_hover_text("O texto que copiar durante a sessão fica disponível no outro computador.");
-    switch(ui, &mut p.files, want.files, Some(Icon::Folder), "Transferir ficheiros", height);
+    switch(ui, &mut p.files, want.files, Some(Icon::File), "Enviar e receber ficheiros", height)
+        .on_hover_text("Cada ficheiro que lhe enviarem tem de ser aceite por si.");
+    switch(ui, &mut p.browse, want.browse && p.files, Some(Icon::Folder), "Explorar os meus ficheiros", height)
+        .on_hover_text("Ver as suas pastas, levar e deixar ficheiros sem perguntar a cada um. Fica tudo na lista do painel.");
     switch(ui, &mut p.chat, want.chat, Some(Icon::Chat), "Trocar mensagens", height);
     if !p.view {
         p.control = false;
+    }
+    if !p.files {
+        p.browse = false;
     }
 }
 
@@ -430,7 +528,8 @@ impl App {
                 Event::Online(o) => self.online = o,
                 Event::Incoming(r) => {
                     self.notice = None;
-                    self.incoming = Some((r.clone(), r.want));
+                    // Explorar os ficheiros só se a pessoa o ligar.
+                    self.incoming = Some((r.clone(), Perms { browse: false, ..r.want }));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
                     ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Critical));
                 }
@@ -479,6 +578,13 @@ impl App {
             at: None,
             wheel: Vec2::ZERO,
             small: false,
+            explorer: false,
+            local: Pane::default(),
+            remote: Pane::default(),
+            asked: false,
+            note: None,
+            ask: None,
+            seen: None,
         });
         if host {
             // Aviso permanente: por cima de tudo e sem botão de minimizar.
@@ -514,10 +620,37 @@ impl App {
                 }
             }
             SessionEvent::Changed => {
-                if !l.s.info.host && !l.s.perms().view {
+                let p = l.s.perms();
+                if !l.s.info.host && !p.view {
                     l.tex = None;
                 }
+                if !l.s.info.host && !p.browse {
+                    l.remote = Pane::default();
+                }
+                if p.browse {
+                    l.asked = false;
+                }
+                // Um ficheiro à espera de resposta tem de se ver.
+                let waiting = l.s.transfers().iter().any(|t| !t.1.outgoing && t.1.state == FileState::Offered);
+                if waiting && l.s.info.host && l.small {
+                    l.small = false;
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(HOST_SIZE.into()));
+                }
             }
+            SessionEvent::Dir { req, path, entries, error } => {
+                if req == l.remote.req {
+                    l.remote.show(path, error.map_or(Ok(entries), Err));
+                }
+            }
+            SessionEvent::Asked(p) => {
+                l.ask = Some(p);
+                if l.small {
+                    l.small = false;
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(HOST_SIZE.into()));
+                }
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+            }
+            SessionEvent::Browsed(p) => l.seen = Some(if p.is_empty() { "Início".into() } else { p }),
             SessionEvent::Ended(m) => {
                 win::capture_keys(None);
                 self.live = None;
@@ -539,10 +672,7 @@ impl App {
 
     fn offer(&mut self, p: &std::path::Path) {
         if let Some(l) = &mut self.live {
-            l.panel = true;
-            if let Err(m) = l.s.offer_file(p) {
-                l.chat.push((false, format!("[aviso] {m}")));
-            }
+            l.send_file(p);
         }
     }
 
@@ -1052,6 +1182,7 @@ impl App {
                 for (t, b) in [
                     ("Deixar alguém aceder a este computador", "Diga-lhe o seu ID. Quando o pedido aparecer, confirme o código por telefone e escolha o que autoriza."),
                     ("Aceder a outro computador", "Escreva o ID dele em Computadores e carregue em Ligar. A outra pessoa tem de aceitar."),
+                    ("Ficheiros", "Na sessão, carregue em Ficheiros: à esquerda está este computador e à direita o outro. Escolha ficheiros e carregue em Enviar ou Receber, ou arraste-os para a janela. Para ver as pastas do outro computador, a pessoa tem de ligar Explorar os meus ficheiros; sem isso, aceita cada ficheiro que lhe enviar."),
                     ("Copiar e colar", "Durante a sessão, o texto copiado num computador pode ser colado no outro. Conteúdo marcado como secreto por gestores de palavras-passe não é enviado."),
                     ("Pela Internet", "Os dois computadores têm de usar o mesmo servidor de ligação, indicado nas Definições. Na mesma rede não é preciso servidor."),
                     ("Se não ligar", "Permita o Remote Access na firewall do Windows em redes privadas. O Windows não deixa controlar janelas de administrador."),
@@ -1072,11 +1203,11 @@ impl App {
     fn pick(&self) {
         let (tx, ctx) = (self.picked.0.clone(), CTX.get().cloned());
         std::thread::spawn(move || {
-            if let Some(p) = rfd::FileDialog::new().set_title("Escolher ficheiro a enviar").pick_file() {
+            for p in rfd::FileDialog::new().set_title("Escolher ficheiros a enviar").pick_files().unwrap_or_default() {
                 let _ = tx.send(p);
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
             }
         });
     }
@@ -1117,16 +1248,61 @@ impl App {
             return;
         }
         let mut n = p;
+        if let Some(a) = l.ask {
+            ui.add_space(4.0);
+            alert(ui, |ui| {
+                ui.label(bold(format!("{name} pede autorização para:"), 14.5));
+                for t in asked_names(a) {
+                    ui.label(format!("•  {t}"));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_sized([110.0, 32.0], solid("Permitir", FILL)).clicked() {
+                        n = merge(n, a);
+                        l.ask = None;
+                    }
+                    if ui.add_sized([90.0, 32.0], Button::new("Recusar")).clicked() {
+                        l.ask = None;
+                    }
+                });
+            });
+        }
+        for (id, t) in s.transfers() {
+            if t.outgoing || t.state != FileState::Offered {
+                continue;
+            }
+            ui.add_space(4.0);
+            alert(ui, |ui| {
+                ui.label(bold(format!("{name} quer enviar-lhe um ficheiro"), 14.5));
+                ui.add(Label::new(format!("{}  ·  {}", t.name, bytes(t.size))).truncate()).on_hover_text(&t.name);
+                ui.label(soft("Fica guardado em Transferências › Remote Access."));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_sized([110.0, 32.0], solid("Aceitar", FILL)).clicked() {
+                        if let Err(m) = s.accept_file(id) {
+                            l.chat.push((false, format!("[aviso] {m}")));
+                        }
+                    }
+                    if ui.add_sized([90.0, 32.0], Button::new("Recusar")).clicked() {
+                        s.cancel_file(id);
+                    }
+                });
+            });
+        }
         ui.add_space(2.0);
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             permissions(ui, &mut n, Perms::ALL, true, 31.0);
+            if let Some(seen) = l.seen.as_ref().filter(|_| n.browse) {
+                ui.add_space(4.0);
+                ui.add(Label::new(soft(format!("Última pasta aberta: {seen}"))).truncate()).on_hover_text(seen);
+            }
         });
         if n != p {
             s.set_perms(n);
         }
         l.unread = 0;
-        l.side(ui, &mut pick);
+        l.side(ui, &mut pick, true);
         if pick {
             self.pick();
         }
@@ -1208,6 +1384,13 @@ impl App {
                 if quality_box(ui, "q", &mut l.quality) {
                     s.set_quality(l.quality);
                 }
+                ui.separator();
+                let waiting = s.transfers().iter().filter(|t| !t.1.outgoing && t.1.state == FileState::Offered).count();
+                let t = if waiting > 0 { format!("Ficheiros ({waiting})") } else { "Ficheiros".into() };
+                let r = ui.add(Button::new(t).selected(l.explorer)).on_hover_text("Ver e trocar ficheiros com o outro computador");
+                if r.clicked() {
+                    l.explorer = !l.explorer;
+                }
                 ui.menu_button("Vista", |ui| {
                     ui.set_min_width(190.0);
                     if ui.button(if l.fit { "Tamanho real" } else { "Ajustar à janela" }).clicked() {
@@ -1225,10 +1408,9 @@ impl App {
                         ui.close();
                     }
                 });
-                let open = s.transfers().iter().filter(|t| !t.1.outgoing && t.1.state == FileState::Offered).count();
-                let t = match l.unread + open {
-                    0 => "Mensagens e ficheiros".into(),
-                    n => format!("Mensagens e ficheiros ({n})"),
+                let t = match l.unread {
+                    0 => "Mensagens".into(),
+                    n => format!("Mensagens ({n})"),
                 };
                 // As ações da sessão ficam encostadas à direita.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1244,10 +1426,16 @@ impl App {
         if l.panel {
             l.unread = 0;
             let f = Frame::new().fill(BG).inner_margin(12);
-            SidePanel::right("side").default_width(310.0).min_width(240.0).frame(f).show(ctx, |ui| l.side(ui, &mut pick));
+            SidePanel::right("side").default_width(310.0).min_width(240.0).frame(f).show(ctx, |ui| l.side(ui, &mut pick, false));
         }
-        let back = Frame::new().fill(Color32::from_rgb(10, 11, 13));
-        CentralPanel::default().frame(back).show(ctx, |ui| l.screen(ui, p));
+        if l.explorer {
+            win::capture_keys(None);
+            let f = Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 12));
+            CentralPanel::default().frame(f).show(ctx, |ui| l.explore(ui, &mut pick));
+        } else {
+            let back = Frame::new().fill(Color32::from_rgb(10, 11, 13));
+            CentralPanel::default().frame(back).show(ctx, |ui| l.screen(ui, p));
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
         if pick {
             self.pick();
@@ -1375,27 +1563,29 @@ impl Live {
     }
 
     /// Mensagens e ficheiros, igual nos dois lados.
-    fn side(&mut self, ui: &mut Ui, pick: &mut bool) {
+    fn side(&mut self, ui: &mut Ui, pick: &mut bool, with_files: bool) {
         let p = self.s.perms();
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(bold("Ficheiros", 14.5));
-            if ui.add_enabled(p.files, Button::new("Enviar…")).clicked() {
-                *pick = true;
-            }
-            if !p.files {
-                ui.label(soft("Não autorizado"));
-            }
-        });
-        let list = self.s.transfers();
-        if !list.is_empty() {
-            ScrollArea::vertical().id_salt("files").max_height(170.0).show(ui, |ui| {
-                for (id, t) in list.iter().rev() {
-                    self.transfer(ui, *id, t);
+        if with_files {
+            ui.horizontal(|ui| {
+                ui.label(bold("Ficheiros", 14.5));
+                if ui.add_enabled(p.files, Button::new("Enviar ficheiros…")).clicked() {
+                    *pick = true;
+                }
+                if !p.files {
+                    ui.label(soft("Não autorizado"));
                 }
             });
+            let list = self.s.transfers();
+            if !list.is_empty() {
+                ScrollArea::vertical().id_salt("files").max_height(170.0).show(ui, |ui| {
+                    for (id, t) in list.iter().rev() {
+                        self.transfer(ui, *id, t);
+                    }
+                });
+            }
+            ui.separator();
         }
-        ui.separator();
         ui.label(bold("Mensagens", 14.5));
         let room = (ui.available_height() - 48.0).max(40.0);
         ScrollArea::vertical().id_salt("chat").max_height(room).min_scrolled_height(room).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
@@ -1426,52 +1616,407 @@ impl Live {
     }
 
     fn transfer(&mut self, ui: &mut Ui, id: u32, t: &Transfer) {
-        ui.add(Label::new(format!("{} {}", if t.outgoing { "Enviar:" } else { "Receber:" }, t.name)).truncate())
-            .on_hover_text(&t.name);
         ui.horizontal(|ui| {
+            let (arrow, col, tip) = if t.outgoing { ("↑", ACCENT, "Enviado daqui") } else { ("↓", GOOD, "Recebido aqui") };
+            ui.label(RichText::new(arrow).color(col).size(15.0)).on_hover_text(tip);
+            ui.add(Label::new(&t.name).truncate()).on_hover_text(t.path.display().to_string());
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
             match t.state {
                 FileState::Offered if t.outgoing => {
-                    ui.label(soft(format!("{}, à espera que aceitem", bytes(t.size))));
+                    ui.label(soft(format!("À espera que aceitem · {}", bytes(t.size))));
                 }
                 FileState::Offered => {
-                    ui.label(soft(bytes(t.size)));
                     if ui.add(solid("Aceitar", FILL)).clicked() {
                         if let Err(m) = self.s.accept_file(id) {
+                            self.note = Some(m.clone());
                             self.chat.push((false, format!("[aviso] {m}")));
                         }
                     }
+                    ui.label(soft(bytes(t.size)));
                 }
                 FileState::Active => {
                     let f = t.done as f32 / t.size.max(1) as f32;
-                    ui.add(ProgressBar::new(f).desired_width(100.0).fill(FILL).show_percentage());
+                    ui.add(ProgressBar::new(f).desired_width(110.0).fill(FILL).show_percentage());
                     ui.label(soft(format!("{}/s", bytes(t.speed))));
                 }
                 FileState::Done if t.outgoing => {
-                    ui.label(soft(format!("{}, enviado", bytes(t.size))));
+                    ui.label(soft(format!("Enviado · {}", bytes(t.size))));
                 }
                 FileState::Done => {
-                    ui.label(soft(format!("{}, guardado", bytes(t.size))));
-                    if ui.button("Abrir pasta").clicked() {
-                        if let Some(d) = t.path.parent() {
-                            let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
-                        }
+                    ui.label(RichText::new(format!("Recebido · {}", bytes(t.size))).color(GOOD).size(13.5));
+                    if ui.small_button("Mostrar").on_hover_text(t.path.display().to_string()).clicked() {
+                        use std::os::windows::process::CommandExt;
+                        let arg = format!("/select,\"{}\"", t.path.display());
+                        let _ = std::process::Command::new("explorer.exe").raw_arg(arg).spawn();
                     }
                 }
                 FileState::Cancelled => {
                     ui.label(soft("Cancelado"));
                 }
                 FileState::Failed => {
-                    ui.label(RichText::new("Falhou").color(BAD));
+                    ui.label(RichText::new("Falhou").color(BAD).size(13.5));
                 }
             }
             if matches!(t.state, FileState::Offered | FileState::Active) {
                 let label = if !t.outgoing && t.state == FileState::Offered { "Recusar" } else { "Cancelar" };
-                if ui.button(label).clicked() {
+                if ui.small_button(label).clicked() {
                     self.s.cancel_file(id);
                 }
             }
         });
+        ui.add_space(4.0);
     }
+
+    /// Envia um ficheiro: para a pasta remota aberta, se puder explorar;
+    /// senão, o outro lado decide se aceita.
+    fn send_file(&mut self, p: &std::path::Path) {
+        let browse = self.s.perms().browse && !self.s.info.host;
+        let r = if self.explorer && browse && !self.remote.path.is_empty() {
+            self.s.upload(p, &self.remote.path)
+        } else {
+            if !self.explorer {
+                self.panel = true;
+            }
+            self.s.offer_file(p)
+        };
+        match r {
+            Ok(()) => self.note = None,
+            Err(m) => {
+                self.note = Some(m.clone());
+                self.chat.push((false, format!("[aviso] {m}")));
+            }
+        }
+    }
+
+    // ---------- explorador (técnico) ----------
+
+    fn explore(&mut self, ui: &mut Ui, pick: &mut bool) {
+        let p = self.s.perms();
+        let peer = if self.s.info.peer_name.is_empty() { "Computador remoto".to_string() } else { self.s.info.peer_name.clone() };
+        if !self.local.loaded {
+            self.local.open_local(String::new());
+        }
+        let browse = p.files && p.browse;
+        if browse && !self.remote.loaded && !self.remote.loading {
+            self.remote.loading = true;
+            self.remote.req = self.s.list_dir("");
+        }
+
+        let list = self.s.transfers();
+        let bottom = if list.is_empty() { 0.0 } else { 180.0 };
+        let gap = 136.0;
+        let full = ui.available_size();
+        let w = ((full.x - gap) / 2.0 - 4.0).max(200.0);
+        let h = (full.y - bottom - 34.0).max(180.0);
+
+        // Linha de ajuda por cima.
+        ui.horizontal(|ui| {
+            let t = if !p.files {
+                "A outra pessoa não autorizou ficheiros."
+            } else if browse {
+                "Escolha ficheiros de um lado e carregue em Enviar ou Receber. Também pode arrastá-los para esta janela."
+            } else {
+                "Pode enviar ficheiros: a outra pessoa aceita cada um. Para ver as pastas dela, peça autorização."
+            };
+            ui.label(soft(t));
+            if let Some(n) = &self.note {
+                ui.label(RichText::new(n).color(BAD).size(13.5));
+            }
+        });
+        ui.add_space(6.0);
+
+        let mut send_now: Vec<String> = Vec::new();
+        let mut get_now: Vec<String> = Vec::new();
+        ui.horizontal_top(|ui| {
+            // Este computador.
+            ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+                pane_frame(ui, h, |ui| match pane(ui, &mut self.local, "Este computador", "local", p.files) {
+                    Some(PaneAct::Open(path)) => self.local.open_local(path),
+                    Some(PaneAct::Send(path)) => send_now.push(path),
+                    None => {}
+                });
+            });
+
+            // Ações ao meio.
+            ui.allocate_ui_with_layout(vec2(gap, h), Layout::top_down(Align::Center), |ui| {
+                ui.set_width(gap);
+                ui.vertical_centered(|ui| {
+                    ui.add_space((h / 2.0 - 70.0).max(0.0));
+                    let out = self.local.chosen();
+                    let can_send = p.files && !out.is_empty() && (!browse || !self.remote.path.is_empty());
+                    let t = if out.len() > 1 { format!("Enviar {} →", out.len()) } else { "Enviar →".into() };
+                    let r = ui.add_enabled(can_send, solid(&t, FILL).min_size(vec2(116.0, 36.0)));
+                    let why = if !p.files {
+                        "Ficheiros não autorizados."
+                    } else if out.is_empty() && self.local.chosen_dirs() > 0 {
+                        "Para já só ficheiros: abra a pasta e escolha-os."
+                    } else if out.is_empty() {
+                        "Escolha ficheiros à esquerda."
+                    } else {
+                        "Abra primeiro a pasta de destino à direita."
+                    };
+                    if r.on_disabled_hover_text(why).clicked() {
+                        send_now.extend(out);
+                    }
+                    ui.add_space(10.0);
+                    let back = self.remote.chosen();
+                    let can_get = browse && !back.is_empty() && !self.local.path.is_empty();
+                    let t = if back.len() > 1 { format!("← Receber {}", back.len()) } else { "← Receber".into() };
+                    let r = ui.add_enabled(can_get, solid(&t, FILL).min_size(vec2(116.0, 36.0)));
+                    let why = if !browse {
+                        "Precisa de autorização para explorar."
+                    } else if back.is_empty() && self.remote.chosen_dirs() > 0 {
+                        "Para já só ficheiros: abra a pasta e escolha-os."
+                    } else if back.is_empty() {
+                        "Escolha ficheiros à direita."
+                    } else {
+                        "Abra primeiro a pasta de destino à esquerda."
+                    };
+                    if r.on_disabled_hover_text(why).clicked() {
+                        get_now.extend(back);
+                    }
+                    if p.files && !browse {
+                        ui.add_space(18.0);
+                        let b = Button::new("Escolher…").min_size(vec2(116.0, 32.0));
+                        let r = ui.add(b).on_hover_text("Escolher ficheiros a enviar; a outra pessoa aceita cada um");
+                        if r.clicked() {
+                            *pick = true;
+                        }
+                    }
+                });
+            });
+
+            // Computador remoto.
+            ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+                pane_frame(ui, h, |ui| {
+                    if browse {
+                        match pane(ui, &mut self.remote, &peer, "remoto", true) {
+                            Some(PaneAct::Open(path)) => {
+                                self.remote.loading = true;
+                                self.remote.req = self.s.list_dir(&path);
+                            }
+                            Some(PaneAct::Send(path)) if !self.local.path.is_empty() => get_now.push(path),
+                            Some(PaneAct::Send(_)) => {
+                                self.note = Some("Abra primeiro uma pasta neste computador, à esquerda.".into())
+                            }
+                            None => {}
+                        }
+                    } else {
+                        ui.label(bold(&peer, 15.0));
+                        ui.add_space((h / 2.0 - 100.0).max(0.0));
+                        ui.vertical_centered(|ui| {
+                            let (q, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                            icon(ui.painter(), q.center(), 30.0, Icon::Lock, SOFT);
+                            ui.add_space(6.0);
+                            ui.label("As pastas deste computador estão fechadas.");
+                            ui.label(soft("Só a pessoa do outro lado as pode abrir."));
+                            ui.add_space(10.0);
+                            if self.asked {
+                                ui.label(RichText::new("Pedido enviado. À espera de resposta…").color(LIVE));
+                            } else if ui.add(solid("Pedir autorização", FILL).min_size(vec2(170.0, 34.0))).clicked() {
+                                self.s.ask(Perms { files: true, browse: true, ..Perms::default() });
+                                self.asked = true;
+                            }
+                        });
+                    }
+                });
+            });
+        });
+
+        for path in send_now {
+            self.send_file(std::path::Path::new(&path));
+        }
+        for path in get_now {
+            let to = std::path::PathBuf::from(&self.local.path);
+            match self.s.download(&path, &to) {
+                Ok(()) => self.note = None,
+                Err(m) => self.note = Some(m),
+            }
+        }
+        // Atualiza a pasta local quando uma descarga acaba.
+        let done = list.iter().filter(|t| !t.1.outgoing && t.1.state == FileState::Done).count();
+        let key = Id::new("recebidos");
+        if done != ui.data(|d| d.get_temp::<usize>(key).unwrap_or(0)) {
+            ui.data_mut(|d| d.insert_temp(key, done));
+            if !self.local.path.is_empty() {
+                let (path, sel) = (self.local.path.clone(), std::mem::take(&mut self.local.sel));
+                self.local.open_local(path);
+                self.local.sel = sel;
+            }
+        }
+
+        if !list.is_empty() {
+            ui.add_space(10.0);
+            ui.label(bold("Transferências", 14.5));
+            ScrollArea::vertical().id_salt("trans").auto_shrink(false).show(ui, |ui| {
+                for (id, t) in list.iter().rev() {
+                    self.transfer(ui, *id, t);
+                }
+            });
+        }
+    }
+}
+
+fn pane_frame(ui: &mut Ui, h: f32, add: impl FnOnce(&mut Ui)) {
+    Frame::new().fill(PANEL).corner_radius(6).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width() - 20.0);
+        ui.set_height(h - 20.0);
+        add(ui)
+    });
+}
+
+/// Lista de uma pasta: clique escolhe (Ctrl para vários), duplo clique abre
+/// a pasta ou envia o ficheiro para o outro lado.
+fn pane(ui: &mut Ui, pn: &mut Pane, name: &str, id: &str, can_send: bool) -> Option<PaneAct> {
+    let mut act = None;
+    let home = !pn.path.is_empty();
+    ui.horizontal(|ui| {
+        ui.label(bold(name, 15.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, Icon::Refresh, "Atualizar", INK).clicked() {
+                act = Some(PaneAct::Open(pn.path.clone()));
+            }
+            if icon_button(ui, Icon::Home, "Início", if home { INK } else { SOFT }).clicked() && home {
+                act = Some(PaneAct::Open(String::new()));
+            }
+            if icon_button(ui, Icon::Up, "Pasta acima", if home { INK } else { SOFT }).clicked() && home {
+                act = Some(PaneAct::Open(pn.parent()));
+            }
+        });
+    });
+    let t = pn.title();
+    let r = Frame::new().fill(FIELD).corner_radius(4).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(Label::new(RichText::new(&t).size(13.0)).truncate())
+    });
+    r.inner.on_hover_text(&t);
+    ui.add_space(4.0);
+
+    if pn.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(soft("A abrir…"));
+        });
+        return act;
+    }
+    if let Some(e) = &pn.error {
+        ui.label(RichText::new(e).color(BAD));
+        return act;
+    }
+    if pn.entries.is_empty() {
+        ui.label(soft("Pasta vazia."));
+        return act;
+    }
+    let top = pn.path.is_empty();
+    let rows = pn.entries.len();
+    let ctrl = ui.input(|i| i.modifiers.command);
+    let room = (ui.available_height() - 24.0).max(60.0);
+    ScrollArea::vertical().id_salt(id).auto_shrink(false).max_height(room).show_rows(ui, 28.0, rows, |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for e in &pn.entries[range] {
+            let (q, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+            let on = pn.sel.contains(&e.name);
+            let p = ui.painter();
+            if on {
+                p.rect_filled(q, 4.0, Color32::from_rgb(38, 62, 110));
+            } else if r.hovered() {
+                p.rect_filled(q, 4.0, HOVER);
+            }
+            let y = q.center().y;
+            let (i, c) = if e.dir { (Icon::Folder, LIVE) } else { (Icon::File, SOFT) };
+            icon(p, pos2(q.left() + 14.0, y), 15.0, i, c);
+            let shown = if e.label.is_empty() { &e.name } else { &e.label };
+            let right = if top { 0.0 } else { 230.0 };
+            let font = FontId::proportional(13.5);
+            cell(p, pos2(q.left() + 30.0, y), Align2::LEFT_CENTER, shown, font, INK, q.width() - 36.0 - right);
+            if !top {
+                let small = FontId::proportional(12.5);
+                if !e.dir {
+                    cell(p, pos2(q.right() - 140.0, y), Align2::RIGHT_CENTER, &bytes(e.size), small.clone(), SOFT, 80.0);
+                }
+                let d = win::local_date(e.modified);
+                cell(p, pos2(q.right() - 6.0, y), Align2::RIGHT_CENTER, &d, small, SOFT, 128.0);
+            }
+            let what = if e.dir { "Pasta" } else { "Ficheiro" };
+            r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, format!("{what} {shown}")));
+            if r.double_clicked() {
+                if e.dir {
+                    act = Some(PaneAct::Open(pn.child(&e.name)));
+                } else if can_send {
+                    act = Some(PaneAct::Send(pn.child(&e.name)));
+                }
+            } else if r.clicked() {
+                if !ctrl {
+                    pn.sel.clear();
+                }
+                if on && ctrl {
+                    pn.sel.remove(&e.name);
+                } else {
+                    pn.sel.insert(e.name.clone());
+                }
+            }
+        }
+    });
+    let t = match pn.sel.len() {
+        0 if top => String::new(),
+        0 => format!("{rows} itens · Ctrl + clique escolhe vários"),
+        1 => "1 escolhido · duplo clique abre ou envia".into(),
+        n => format!("{n} escolhidos"),
+    };
+    ui.label(soft(t));
+    act
+}
+
+/// Caixa de aviso que pede uma decisão.
+fn alert(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(Color32::from_rgb(33, 45, 70))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 98, 170)))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        });
+}
+
+fn asked_names(p: Perms) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if p.view {
+        v.push("Ver o ecrã");
+    }
+    if p.control {
+        v.push("Controlar rato e teclado");
+    }
+    if p.files && !p.browse {
+        v.push("Enviar e receber ficheiros");
+    }
+    if p.browse {
+        v.push("Explorar os seus ficheiros");
+    }
+    if p.chat {
+        v.push("Trocar mensagens");
+    }
+    if p.clipboard {
+        v.push("Copiar e colar texto");
+    }
+    v
+}
+
+/// Junta permissões; explorar implica ficheiros e controlo implica ver.
+fn merge(a: Perms, b: Perms) -> Perms {
+    let mut m = Perms {
+        view: a.view || b.view,
+        control: a.control || b.control,
+        files: a.files || b.files || b.browse,
+        chat: a.chat || b.chat,
+        clipboard: a.clipboard || b.clipboard,
+        browse: a.browse || b.browse,
+    };
+    m.view |= m.control;
+    m
 }
 
 static CTX: std::sync::OnceLock<Context> = std::sync::OnceLock::new();

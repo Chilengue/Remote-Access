@@ -28,6 +28,23 @@ aceder a outro computador está sempre à direita.
    Quem acede tem uma barra com controlo, teclas especiais, ecrã, qualidade, vista,
    mensagens e ficheiros.
 
+### Ficheiros
+
+Na barra da sessão, **Ficheiros** abre um explorador com dois lados: **Este computador** à
+esquerda e o outro computador à direita. Escolha ficheiros (Ctrl + clique para vários) e carregue
+em **Enviar →** ou **← Receber**; um duplo clique abre uma pasta ou envia o ficheiro. Também pode
+arrastar ficheiros do Explorador do Windows para a janela.
+
+- Ver as pastas do outro computador exige a permissão **Explorar os meus ficheiros**, desligada por
+  omissão. Quem ajuda pode carregar em **Pedir autorização**; a outra pessoa vê
+  **Permitir / Recusar**.
+- Sem essa permissão, cada ficheiro enviado aparece num aviso com **Aceitar / Recusar** e fica em
+  `Transferências\Remote Access`.
+- Nunca se substitui um ficheiro existente, e os ficheiros recebidos ficam marcados como vindos da
+  Internet, para o Windows avisar antes de os abrir. Quem é ajudado vê no painel todas as
+  transferências e a última pasta aberta.
+- Para já transferem-se ficheiros, não pastas inteiras.
+
 Com **Copiar e colar texto** autorizado, o texto copiado num computador pode ser colado no outro.
 Conteúdo marcado como secreto por gestores de palavras-passe não é enviado.
 

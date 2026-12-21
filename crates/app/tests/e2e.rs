@@ -39,7 +39,7 @@ struct Node {
     dir: PathBuf,
 }
 
-const VIEW: Perms = Perms { view: true, control: false, files: false, chat: false, clipboard: false };
+const VIEW: Perms = Perms { view: true, control: false, files: false, chat: false, clipboard: false, browse: false };
 
 fn node(server: &str) -> Node {
     // Ocupa a porta de descoberta para que o relay seja mesmo usado.
@@ -369,5 +369,81 @@ fn files_both_ways_and_revocation() {
     until("aviso", || ts.offer_file(&src).is_err());
     let left: Vec<_> = std::fs::read_dir(host.dir.join("recebidos")).unwrap().flatten().map(|f| f.file_name()).collect();
     assert_eq!(left.len(), 1, "{left:?}");
+    ts.end("fim");
+}
+
+fn dir(tech: &Node, s: &Session, path: &str) -> Result<Vec<DirEntry>, String> {
+    let want = s.list_dir(path);
+    tech.wait("pasta", |e| match e {
+        Event::Session(SessionEvent::Dir { req, entries, error, .. }) if req == want => {
+            Some(error.map_or(Ok(entries), Err))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn explorer_lists_downloads_uploads_and_asks() {
+    let (host, tech) = (node(""), node(""));
+    let shared = host.dir.join("partilha");
+    std::fs::create_dir_all(shared.join("Pasta")).unwrap();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 13) as u8).collect();
+    std::fs::write(shared.join("dados.bin"), &data).unwrap();
+    let base = shared.display().to_string();
+
+    // Só «ficheiros»: ainda não pode explorar.
+    let files = Perms { files: true, ..VIEW };
+    let (hs, ts) = join(&host, &tech, &host.addr(), files);
+    assert_eq!(dir(&tech, &ts, &base), Err("Não autorizado.".into()));
+    let dest = tech.dir.join("destino");
+    std::fs::create_dir_all(&dest).unwrap();
+    assert!(ts.download(&format!("{base}\\dados.bin"), &dest).is_err());
+
+    // Pede, e só o computador remoto decide.
+    ts.ask(Perms { browse: true, ..Perms::default() });
+    let asked = host.wait("pedido de permissão", |e| match e {
+        Event::Session(SessionEvent::Asked(p)) => Some(p),
+        _ => None,
+    });
+    assert!(asked.browse);
+    hs.set_perms(Perms { browse: true, ..files });
+    until("permissão", || ts.perms().browse);
+
+    let v = dir(&tech, &ts, &base).unwrap();
+    let names: Vec<_> = v.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect();
+    assert_eq!(names, [("Pasta", true, 0), ("dados.bin", false, 200_000)]);
+    let seen = host.wait("pasta vista", |e| match e {
+        Event::Session(SessionEvent::Browsed(p)) => Some(p),
+        _ => None,
+    });
+    assert_eq!(seen, base, "quem está a ser ajudado vê que pastas foram abertas");
+    assert!(dir(&tech, &ts, "").unwrap().iter().any(|e| e.name == "C:\\"));
+    assert_eq!(dir(&tech, &ts, &format!("{base}\\..\\x")), Err("Caminho inválido.".into()));
+
+    // Descarregar: sem perguntar outra vez, para a pasta escolhida.
+    ts.download(&format!("{base}\\dados.bin"), &dest).unwrap();
+    until("descarga", || std::fs::read(dest.join("dados.bin")).is_ok_and(|d| d == data));
+    let mark = format!("{}:Zone.Identifier", dest.join("dados.bin").display());
+    assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+
+    // Carregar para uma pasta remota, sem substituir o que lá está.
+    let local = tech.dir.join("dados.bin");
+    std::fs::write(&local, b"novo").unwrap();
+    for _ in 0..2 {
+        ts.upload(&local, &format!("{base}\\Pasta")).unwrap();
+    }
+    until("carregar", || shared.join("Pasta").join("dados (2).bin").exists());
+    until("carregar", || std::fs::read(shared.join("Pasta").join("dados.bin")).is_ok_and(|d| d == b"novo"));
+
+    // Pasta inválida ou caminho estranho: recusado sem criar nada.
+    ts.upload(&local, "C:\\nao\\existe").unwrap();
+    ts.upload(&local, "\\\\?\\C:\\").unwrap();
+    until("recusa", || ts.transfers().iter().filter(|t| t.1.state == FileState::Cancelled).count() == 2);
+
+    // Retirar «explorar» volta ao início.
+    hs.set_perms(files);
+    until("retirada", || !ts.perms().browse);
+    assert!(ts.download(&format!("{base}\\dados.bin"), &dest).is_err());
+    assert_eq!(dir(&tech, &ts, &base), Err("Não autorizado.".into()));
     ts.end("fim");
 }

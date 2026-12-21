@@ -377,6 +377,25 @@ pub fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
+/// Data local de um instante em segundos desde 1970 (vazio se não for válido).
+pub fn local_date(secs: u64) -> String {
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    if secs == 0 {
+        return String::new();
+    }
+    let t = (secs + 11_644_473_600) * 10_000_000;
+    let utc = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut local, mut st) = (FILETIME::default(), Default::default());
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local).is_err() || FileTimeToSystemTime(&local, &mut st).is_err() {
+            return String::new();
+        }
+    }
+    let st: windows::Win32::Foundation::SYSTEMTIME = st;
+    format!("{:02}/{:02}/{} {:02}:{:02}", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute)
+}
+
 pub fn now() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}/{:02}/{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
@@ -402,6 +421,47 @@ pub fn os_name() -> String {
         RtlGetVersion(&mut i);
         format!("Windows {} (build {})", if i.build >= 22000 { 11 } else { i.major }, i.build)
     }
+}
+
+/// Pastas habituais do utilizador (já com o OneDrive, se for o caso), com o nome a mostrar.
+pub fn places() -> Vec<(PathBuf, &'static str)> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::*;
+    let list = [
+        (FOLDERID_Desktop, "Ambiente de trabalho"),
+        (FOLDERID_Documents, "Documentos"),
+        (FOLDERID_Downloads, "Transferências"),
+        (FOLDERID_Pictures, "Imagens"),
+    ];
+    list.iter()
+        .filter_map(|(id, name)| unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let path = p.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(p.0 as *const _));
+            Some((path?, *name))
+        })
+        .collect()
+}
+
+/// Unidades com letra, com o nome a mostrar.
+pub fn drives() -> Vec<(PathBuf, String)> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| {
+            let root = format!("{}:\\", (b'A' + i) as char);
+            let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            let kind = match unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) } {
+                2 => "Disco amovível",
+                4 => "Unidade de rede",
+                5 => "Unidade ótica",
+                _ => "Disco local",
+            };
+            let label = format!("{kind} ({}:)", (b'A' + i) as char);
+            (PathBuf::from(root), label)
+        })
+        .collect()
 }
 
 pub fn downloads() -> PathBuf {

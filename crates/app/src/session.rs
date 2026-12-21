@@ -2,11 +2,12 @@
 //! remoto (`host`), seja o que for que o técnico envie.
 use crate::capture::Capture;
 use crate::encode::{decode, Encoder};
+use crate::files;
 use crate::net::BusyGuard;
 use crate::win::{self, Injector, Monitor};
 use ra_core::proto::*;
 use ra_core::secure::{Reader, Secure, Writer};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -37,6 +38,12 @@ pub enum SessionEvent {
     Frame { seq: u32, w: u16, h: u16, patches: Vec<Patch> },
     Cursor(Option<(u16, u16)>),
     Chat(String),
+    /// Técnico: resposta a `list_dir`.
+    Dir { req: u32, path: String, entries: Vec<DirEntry>, error: Option<String> },
+    /// Computador remoto: o técnico pede estas permissões.
+    Asked(Perms),
+    /// Computador remoto: o técnico abriu esta pasta (vazio = início).
+    Browsed(String),
     /// Permissões ou ficheiros mudaram: basta redesenhar.
     Changed,
     Ended(String),
@@ -69,6 +76,8 @@ struct Slot {
     info: Transfer,
     file: Option<File>,
     acks: Option<Sender<u64>>,
+    /// Pedido pelo explorador: termina se `browse` for retirado.
+    browse: bool,
 }
 
 impl Slot {
@@ -127,6 +136,9 @@ pub struct Session {
     acked: Condvar,
     files: Mutex<BTreeMap<u32, Slot>>,
     next_file: AtomicU32,
+    /// Descargas pedidas pelo técnico: número -> pasta onde guardar.
+    wanted: Mutex<HashMap<u32, PathBuf>>,
+    next_req: AtomicU32,
     injector: Mutex<Box<dyn Injector>>,
     sink: Sink,
     busy: Mutex<Option<BusyGuard>>,
@@ -161,6 +173,8 @@ impl Session {
             files: Mutex::default(),
             // Cada lado usa a sua paridade, para os números nunca colidirem.
             next_file: AtomicU32::new(host as u32),
+            wanted: Mutex::default(),
+            next_req: AtomicU32::new(1),
             injector: Mutex::new(injector),
             sink,
             busy: Mutex::new(Some(busy)),
@@ -204,9 +218,7 @@ impl Session {
                 self.release_input();
             }
         }
-        if !p.files {
-            self.cancel_files();
-        }
+        self.cancel_files_for(p);
         self.send(Msg::Perms(p));
     }
 
@@ -354,9 +366,7 @@ impl Session {
             // Só o técnico as aceita.
             Msg::Perms(p) if !host => {
                 *self.perms.lock().unwrap() = p;
-                if !p.files {
-                    self.cancel_files();
-                }
+                self.cancel_files_for(p);
                 (self.sink)(SessionEvent::Changed);
             }
             Msg::Frame { seq, w, h, rects } if !host => {
@@ -371,6 +381,44 @@ impl Session {
                 (self.sink)(SessionEvent::Frame { seq, w, h, patches });
             }
             Msg::Cursor(c) if !host => (self.sink)(SessionEvent::Cursor(c)),
+            Msg::Dir { req, path, entries, error } if !host => {
+                let top = path.is_empty();
+                let entries = entries
+                    .into_iter()
+                    .take(files::MAX_ENTRIES)
+                    .map(|e| DirEntry { name: clean_text(&e.name, 1000), label: clean_text(&e.label, 60), ..e })
+                    // Dentro de uma pasta, só nomes simples.
+                    .filter(|e| !e.name.is_empty() && (top || !e.name.contains(['\\', '/', ':'])))
+                    .collect();
+                let error = error.map(|e| clean_text(&e, 200));
+                (self.sink)(SessionEvent::Dir { req, path, entries, error });
+            }
+
+            Msg::ListDir { req, path } if host => {
+                let p = self.perms();
+                if !(p.files && p.browse) {
+                    let error = Some("Não autorizado.".to_string());
+                    self.send(Msg::Dir { req, path, entries: Vec::new(), error });
+                } else {
+                    (self.sink)(SessionEvent::Browsed(path.clone()));
+                    // Uma unidade de rede lenta não pode atrasar o rato.
+                    let me = self.clone();
+                    thread::spawn(move || {
+                        let (entries, error) = match files::list(&path) {
+                            Ok(v) => (v, None),
+                            Err(e) => (Vec::new(), Some(e)),
+                        };
+                        if me.perms().browse {
+                            me.send(Msg::Dir { req, path, entries, error });
+                        }
+                    });
+                }
+            }
+            Msg::Ask(p) if host => {
+                if p != Perms::default() {
+                    (self.sink)(SessionEvent::Asked(p));
+                }
+            }
 
             Msg::Chat(t) => {
                 if self.perms().chat {
@@ -389,6 +437,7 @@ impl Session {
             | Msg::FileCancel(_)
             | Msg::FileChunk { .. }
             | Msg::FileAck { .. } => self.handle_file(m),
+            Msg::FilePut { .. } | Msg::FileGet { .. } if host => self.handle_file(m),
             _ => return false,
         }
         true
@@ -400,7 +449,20 @@ impl Session {
         self.files.lock().unwrap().iter().map(|(k, v)| (*k, v.info.clone())).collect()
     }
 
+    /// Oferece um ficheiro: o outro lado decide se o aceita.
     pub fn offer_file(&self, path: &Path) -> Result<(), String> {
+        self.offer(path, None)
+    }
+
+    /// Técnico: põe um ficheiro numa pasta do computador remoto (precisa de `browse`).
+    pub fn upload(&self, path: &Path, remote_dir: &str) -> Result<(), String> {
+        if self.info.host || !self.perms().browse {
+            return Err("Não está autorizado a explorar os ficheiros do outro computador.".into());
+        }
+        self.offer(path, Some(remote_dir.to_string()))
+    }
+
+    fn offer(&self, path: &Path, dir: Option<String>) -> Result<(), String> {
         if !self.perms().files {
             return Err("A transferência de ficheiros não foi autorizada.".into());
         }
@@ -413,10 +475,44 @@ impl Session {
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let id = self.next_file.fetch_add(2, Relaxed);
-        let slot = new_slot(name.clone(), meta.len(), true, path.to_path_buf());
+        let mut slot = new_slot(name.clone(), meta.len(), true, path.to_path_buf());
+        slot.browse = dir.is_some();
         self.files.lock().unwrap().insert(id, slot);
-        self.send(Msg::FileOffer { id, name, size: meta.len() });
+        let size = meta.len();
+        self.send(match dir {
+            Some(dir) => Msg::FilePut { id, name, size, dir },
+            None => Msg::FileOffer { id, name, size },
+        });
         Ok(())
+    }
+
+    /// Técnico: pede um ficheiro do computador remoto, para guardar em `to`.
+    pub fn download(&self, remote: &str, to: &Path) -> Result<(), String> {
+        let p = self.perms();
+        if self.info.host || !(p.files && p.browse) {
+            return Err("Não está autorizado a explorar os ficheiros do outro computador.".into());
+        }
+        if !to.is_dir() {
+            return Err("A pasta de destino não existe.".into());
+        }
+        let id = self.next_file.fetch_add(2, Relaxed);
+        self.wanted.lock().unwrap().insert(id, to.to_path_buf());
+        self.send(Msg::FileGet { id, path: remote.to_string() });
+        Ok(())
+    }
+
+    /// Técnico: pede o conteúdo de uma pasta remota; a resposta chega em `SessionEvent::Dir`.
+    pub fn list_dir(&self, path: &str) -> u32 {
+        let req = self.next_req.fetch_add(1, Relaxed);
+        self.send(Msg::ListDir { req, path: path.to_string() });
+        req
+    }
+
+    /// Técnico: pede mais permissões ao computador remoto.
+    pub fn ask(&self, p: Perms) {
+        if !self.info.host {
+            self.send(Msg::Ask(p));
+        }
     }
 
     /// Aceita receber: só agora é criado algum ficheiro em disco.
@@ -425,15 +521,19 @@ impl Session {
         let Some(s) = files.get_mut(&id).filter(|s| !s.info.outgoing && s.info.state == FileState::Offered) else {
             return Ok(());
         };
-        let created = fs::create_dir_all(&self.info.save_dir).ok().and_then(|_| {
-            let path = free_path(&self.info.save_dir, &s.info.name);
+        self.receive_into(id, s, &self.info.save_dir.clone())
+    }
+
+    fn receive_into(&self, id: u32, s: &mut Slot, dir: &Path) -> Result<(), String> {
+        let created = fs::create_dir_all(dir).ok().and_then(|_| {
+            let path = free_path(dir, &s.info.name);
             let f = File::options().write(true).create_new(true).open(part(&path)).ok()?;
             Some((path, f))
         });
         let Some((path, f)) = created else {
             s.stop(FileState::Failed);
             self.send(Msg::FileCancel(id));
-            return Err("Não foi possível criar o ficheiro na pasta de transferências.".into());
+            return Err("Não foi possível criar o ficheiro na pasta escolhida.".into());
         };
         s.info.path = path;
         s.info.state = FileState::Active;
@@ -454,26 +554,80 @@ impl Session {
     }
 
     fn cancel_files(&self) {
-        for (id, s) in self.files.lock().unwrap().iter_mut().filter(|(_, s)| s.open()) {
+        self.cancel_where(|_| true);
+    }
+
+    /// Sem `files` pára tudo; sem `browse` pára o que veio do explorador.
+    fn cancel_files_for(&self, p: Perms) {
+        if !p.files {
+            self.cancel_files();
+        } else if !p.browse {
+            self.wanted.lock().unwrap().clear();
+            self.cancel_where(|s| s.browse);
+        }
+    }
+
+    fn cancel_where(&self, f: impl Fn(&Slot) -> bool) {
+        for (id, s) in self.files.lock().unwrap().iter_mut().filter(|(_, s)| s.open() && f(s)) {
             s.stop(FileState::Cancelled);
             self.send(Msg::FileCancel(*id));
         }
     }
 
     fn handle_file(self: &Arc<Self>, m: Msg) {
-        let allowed = self.perms().files;
+        let p = self.perms();
+        let allowed = p.files;
         let mut files = self.files.lock().unwrap();
+        let pending = files.values().filter(|s| s.open()).count();
         match m {
+            Msg::FilePut { id, name, size, dir } => {
+                // Com `browse` o técnico já pode pôr ficheiros: aceita-se sem perguntar,
+                // sem nunca substituir nada, e fica à vista na lista do painel.
+                let theirs = id % 2 != self.info.host as u32;
+                let dir = files::plain_path(&dir).filter(|d| d.is_dir()).map(Path::to_path_buf);
+                let ok = allowed && p.browse && theirs && !files.contains_key(&id) && pending < MAX_OFFERS;
+                match dir.filter(|_| ok && size <= self.info.max_file) {
+                    Some(dir) => {
+                        let mut slot = new_slot(safe_file_name(&name), size, false, PathBuf::new());
+                        slot.browse = true;
+                        let s = files.entry(id).or_insert(slot);
+                        let _ = self.receive_into(id, s, &dir);
+                    }
+                    None => self.send(Msg::FileCancel(id)),
+                }
+            }
+            Msg::FileGet { id, path } => {
+                let theirs = id % 2 != self.info.host as u32;
+                let ok = allowed && p.browse && theirs && !files.contains_key(&id) && pending < MAX_OFFERS;
+                let file = files::plain_path(&path).filter(|_| ok).and_then(|f| Some((f, fs::metadata(f).ok()?)));
+                match file.filter(|(_, m)| m.is_file()) {
+                    Some((f, m)) => {
+                        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let mut slot = new_slot(name.clone(), m.len(), true, f.to_path_buf());
+                        slot.browse = true;
+                        files.insert(id, slot);
+                        self.send(Msg::FileOffer { id, name, size: m.len() });
+                    }
+                    None => self.send(Msg::FileCancel(id)),
+                }
+            }
             Msg::FileOffer { id, name, size } => {
                 let theirs = id % 2 != self.info.host as u32;
-                let pending = files.values().filter(|s| s.open()).count();
+                let asked = self.wanted.lock().unwrap().remove(&id);
+                // Uma descarga pedida tem o número deste lado; uma oferta, o do outro.
+                let ours_ok = asked.is_some() && p.browse;
                 let ok = allowed
-                    && theirs
+                    && ((theirs && asked.is_none()) || ours_ok)
                     && !files.contains_key(&id)
                     && pending < MAX_OFFERS
                     && size <= self.info.max_file;
                 if ok {
-                    files.insert(id, new_slot(safe_file_name(&name), size, false, PathBuf::new()));
+                    let mut slot = new_slot(safe_file_name(&name), size, false, PathBuf::new());
+                    slot.browse = asked.is_some();
+                    let s = files.entry(id).or_insert(slot);
+                    if let Some(dir) = asked {
+                        let _ = self.receive_into(id, s, &dir);
+                    }
                 } else {
                     self.send(Msg::FileCancel(id));
                 }
@@ -503,6 +657,7 @@ impl Session {
                 }
             }
             Msg::FileCancel(id) => {
+                self.wanted.lock().unwrap().remove(&id);
                 if let Some(s) = files.get_mut(&id).filter(|s| s.open()) {
                     s.stop(FileState::Cancelled);
                 }
@@ -679,7 +834,7 @@ const NO_MONITOR: Monitor = Monitor { handle: 0, x: 0, y: 0, w: 1, h: 1, primary
 fn new_slot(name: String, size: u64, outgoing: bool, path: PathBuf) -> Slot {
     let state = FileState::Offered;
     let info = Transfer { name, size, done: 0, outgoing, state, path, started: Instant::now(), speed: 0 };
-    Slot { info, file: None, acks: None }
+    Slot { info, file: None, acks: None, browse: false }
 }
 
 fn free_path(dir: &Path, name: &str) -> PathBuf {
