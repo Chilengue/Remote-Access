@@ -5,10 +5,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::BOOL;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -65,6 +68,11 @@ pub fn cursor_on(m: &Monitor) -> Option<(u16, u16)> {
 
 pub trait Injector: Send {
     fn inject(&mut self, input: Input, on: &Monitor);
+    /// Texto copiado desde a última chamada.
+    fn copied(&mut self, _host: bool) -> Option<String> {
+        None
+    }
+    fn paste(&mut self, _text: &str) {}
 }
 
 /// Usa `SendInput`. O Windows bloqueia-o em janelas elevadas e no ecrã seguro;
@@ -73,6 +81,7 @@ pub trait Injector: Send {
 pub struct SystemInjector {
     keys: HashSet<(u8, u8, bool)>,
     buttons: HashSet<u8>,
+    clip: Option<u32>,
 }
 
 fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) {
@@ -127,6 +136,23 @@ fn button(b: Button, down: bool) {
 const BUTTONS: [Button; 5] = [Button::Left, Button::Right, Button::Middle, Button::X1, Button::X2];
 
 impl Injector for SystemInjector {
+    fn copied(&mut self, host: bool) -> Option<String> {
+        let now = unsafe { GetClipboardSequenceNumber() };
+        let old = *self.clip.get_or_insert(now);
+        // Do lado de quem ajuda, só conta com esta janela à frente: o que copiar
+        // noutros programas e não quiser usar aqui não sai do computador.
+        if old == now || (!host && unsafe { GetForegroundWindow() } != window()) {
+            return None;
+        }
+        self.clip = Some(now);
+        read_clipboard()
+    }
+
+    fn paste(&mut self, text: &str) {
+        write_clipboard(text);
+        self.clip = Some(unsafe { GetClipboardSequenceNumber() });
+    }
+
     fn inject(&mut self, input: Input, on: &Monitor) {
         match input {
             Input::Move { x, y } => {
@@ -190,6 +216,61 @@ impl Injector for SystemInjector {
     }
 }
 
+// ---------- área de transferência ----------
+
+const CF_UNICODETEXT: u32 = 13;
+
+/// Outro programa pode tê-la aberta por instantes.
+fn with_clipboard<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(Some(window())) }.is_ok() {
+            let r = f();
+            let _ = unsafe { CloseClipboard() };
+            return r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
+}
+
+fn read_clipboard() -> Option<String> {
+    with_clipboard(|| unsafe {
+        // Os gestores de palavras-passe marcam assim o que não deve ser partilhado.
+        let secret = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        if IsClipboardFormatAvailable(secret).is_ok() {
+            return None;
+        }
+        let h = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+        let p = GlobalLock(h) as *const u16;
+        if p.is_null() {
+            return None;
+        }
+        let max = GlobalSize(h) / 2;
+        let s = std::slice::from_raw_parts(p, max);
+        let t = String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(max)]);
+        let _ = GlobalUnlock(h);
+        Some(t)
+    })
+}
+
+fn write_clipboard(text: &str) {
+    let data: Vec<u16> = text.encode_utf16().filter(|c| *c != 0).chain([0]).collect();
+    with_clipboard(|| unsafe {
+        EmptyClipboard().ok()?;
+        let h = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2).ok()?;
+        let p = GlobalLock(h) as *mut u16;
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(h);
+        }
+        // Se correr bem, a memória passa a ser do Windows.
+        if p.is_null() || SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0))).is_err() {
+            let _ = GlobalFree(Some(h));
+        }
+        Some(())
+    });
+}
+
 // ---------- janela principal ----------
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -249,6 +330,10 @@ pub fn attach_window(hwnd: isize) {
     WINDOW.store(hwnd, Ordering::Relaxed);
     unsafe {
         let _ = SetWindowSubclass(window(), Some(subclass), 1, 0);
+        // Barra de título da cor da janela. O Windows 10 ignora.
+        for (what, c) in [(DWMWA_CAPTION_COLOR, COLORREF(0x001D_1816)), (DWMWA_TEXT_COLOR, COLORREF(0x00AF_A39D))] {
+            let _ = DwmSetWindowAttribute(window(), what, &c as *const _ as _, size_of::<COLORREF>() as u32);
+        }
     }
 }
 
@@ -321,4 +406,50 @@ pub fn os_name() -> String {
 
 pub fn downloads() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Downloads").join("Remote Access")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mexe mesmo no rato, carrega numa tecla sem efeito (F24) e repõe
+    /// tudo. Correr à parte: `cargo test real_ -- --ignored`.
+    #[test]
+    #[ignore = "usa o rato e o teclado verdadeiros"]
+    fn real_mouse_and_keyboard() {
+        let mut i = SystemInjector::default();
+        let m = monitors().into_iter().find(|m| m.primary).unwrap();
+        let mut was = POINT::default();
+        unsafe { GetCursorPos(&mut was).unwrap() };
+        i.inject(Input::Move { x: 32768, y: 32768 }, &m);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let at = cursor_on(&m);
+        unsafe { SetCursorPos(was.x, was.y).unwrap() };
+        let (x, y) = at.expect("o rato tem de estar no monitor principal");
+        assert!(x.abs_diff(32768) < 200 && y.abs_diff(32768) < 200, "{x} {y}");
+
+        let f24 = |down| Input::Key { vk: 0x87, scan: 0x76, ext: false, down };
+        let held = || unsafe { GetAsyncKeyState(0x87) } < 0;
+        i.inject(f24(true), &m);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let down = held();
+        i.inject(Input::ReleaseAll, &m);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(down && !held());
+    }
+
+    /// Só corre com a área de transferência vazia, para não estragar o que lá esteja.
+    #[test]
+    #[ignore = "usa a área de transferência verdadeira"]
+    fn real_clipboard() {
+        if unsafe { CountClipboardFormats() } > 0 {
+            panic!("esvazie primeiro a área de transferência");
+        }
+        let mut i = SystemInjector::default();
+        i.paste("Olá, José\r\n2.ª linha €");
+        let got = read_clipboard();
+        assert_eq!(i.copied(true), None, "o que colámos não volta para trás");
+        with_clipboard(|| unsafe { EmptyClipboard().ok() });
+        assert_eq!(got.as_deref(), Some("Olá, José\r\n2.ª linha €"));
+    }
 }

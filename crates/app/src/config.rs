@@ -1,8 +1,9 @@
 //! Preferências, identidade, histórico e registo de segurança (tudo local).
 use crate::win;
 use ra_core::proto::{clean_text, Quality};
-use ra_core::secure::{id_from_key, Identity};
+use ra_core::secure::{id_from_key, key_digest, Identity};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,15 +17,22 @@ pub struct Config {
     pub server: String,
     pub quality: Quality,
     pub max_file_mb: u64,
+    /// Desligado, os pedidos são recusados sem incomodar.
+    pub accept_requests: bool,
+    /// ID e nome dos computadores marcados com estrela.
+    pub favorites: Vec<(u32, String)>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
-            server: String::new(),
+            // Pode vir já definido na compilação, para distribuir a aplicação pronta a usar.
+            server: option_env!("REMOTE_ACCESS_SERVER").unwrap_or_default().into(),
             quality: Quality::Balanced,
             max_file_mb: 2048,
+            accept_requests: true,
+            favorites: Vec::new(),
         }
     }
 }
@@ -38,6 +46,29 @@ pub struct Entry {
     /// Verdadeiro se este computador foi o que recebeu assistência.
     pub hosted: bool,
     pub result: String,
+}
+
+/// Chaves já vistas. Se a de um ID ou de um servidor mudar, alguém se está a fazer passar por ele.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Known {
+    pub peers: BTreeMap<u32, String>,
+    pub servers: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trust {
+    New,
+    Known,
+    Changed,
+}
+
+fn compare(saved: Option<&String>, key: &[u8]) -> Trust {
+    match saved {
+        None => Trust::New,
+        Some(d) if *d == key_digest(key) => Trust::Known,
+        Some(_) => Trust::Changed,
+    }
 }
 
 pub struct Store {
@@ -87,6 +118,40 @@ impl Store {
             .ok_or_else(|| std::io::Error::other("DPAPI indisponível"))?;
         replace(&path, &sealed)?;
         Ok(id)
+    }
+
+    pub fn known(&self) -> Known {
+        fs::read(self.dir.join("known.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn change_known(&self, f: impl FnOnce(&mut Known)) -> std::io::Result<()> {
+        let _g = self.lock.lock();
+        let mut k = self.known();
+        f(&mut k);
+        replace(&self.dir.join("known.json"), &serde_json::to_vec_pretty(&k)?)
+    }
+
+    pub fn check_peer(&self, id: u32, key: &[u8]) -> Trust {
+        compare(self.known().peers.get(&id), key)
+    }
+
+    pub fn check_server(&self, addr: &str, key: &[u8]) -> Trust {
+        compare(self.known().servers.get(addr), key)
+    }
+
+    pub fn remember_peer(&self, id: u32, key: &[u8]) -> std::io::Result<()> {
+        self.change_known(|k| drop(k.peers.insert(id, key_digest(key))))
+    }
+
+    pub fn remember_server(&self, addr: &str, key: &[u8]) -> std::io::Result<()> {
+        self.change_known(|k| drop(k.servers.insert(addr.into(), key_digest(key))))
+    }
+
+    pub fn forget_peers(&self) -> std::io::Result<()> {
+        self.change_known(|k| k.peers.clear())
     }
 
     pub fn history(&self) -> Vec<Entry> {

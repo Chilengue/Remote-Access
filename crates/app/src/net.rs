@@ -1,9 +1,9 @@
 //! Descoberta, pedidos de ligação e registo no servidor de ID.
-use crate::config::{Config, Entry, Store};
+use crate::config::{Config, Entry, Store, Trust};
 use crate::session::{Info, Session, SessionEvent};
 use crate::win::{self, Injector, SystemInjector};
 use ra_core::proto::*;
-use ra_core::secure::{id_from_key, Identity, Secure, PEER, SERVER};
+use ra_core::secure::{fingerprint, id_from_key, key_digest, Identity, Secure, PEER, SERVER};
 use ra_core::{parse_id, DISCOVERY_PORT, PEER_PORT, SERVER_PORT};
 use std::io;
 use std::net::*;
@@ -23,6 +23,8 @@ pub enum Online {
     Connecting,
     Yes,
     Denied,
+    /// A chave do servidor não é a que ficou memorizada.
+    Untrusted,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +40,9 @@ pub struct Request {
     pub name: String,
     pub want: Perms,
     pub code: String,
+    /// Já houve uma sessão aceite com esta mesma chave.
+    pub known: bool,
+    pub fingerprint: String,
     pub since: Instant,
     reply: Mutex<Option<Sender<Option<Perms>>>>,
 }
@@ -107,7 +112,12 @@ pub struct Engine {
     /// Cada tentativa tem um número; cancelar invalida-o.
     attempt: AtomicU32,
     dialing: Mutex<Option<TcpStream>>,
+    /// Chave nova de um servidor conhecido, à espera de decisão.
+    server_key: Mutex<Option<Vec<u8>>>,
 }
+
+const SERVER_CHANGED: &str =
+    "A identidade do servidor mudou. Por segurança, a ligação foi interrompida. Veja o menu Segurança.";
 
 fn err(s: &str) -> io::Error {
     io::Error::other(s)
@@ -129,6 +139,20 @@ fn resolve(addr: &str, port: u16) -> io::Result<SocketAddr> {
     found.find(|a| a.is_ipv4()).ok_or_else(|| err("Endereço não encontrado."))
 }
 
+/// Há dados por ler? Falha se o outro lado fechou. Não bloqueia: no Windows,
+/// fechar o socket noutra thread não interrompe uma leitura já em curso.
+fn readable(s: &TcpStream) -> io::Result<bool> {
+    s.set_nonblocking(true)?;
+    let r = s.peek(&mut [0]);
+    s.set_nonblocking(false)?;
+    match r {
+        Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 impl Engine {
     pub fn start(store: Store, events: Events, options: Options) -> io::Result<Arc<Engine>> {
         let l = TcpListener::bind(("0.0.0.0", options.port)).or_else(|_| TcpListener::bind("0.0.0.0:0"))?;
@@ -145,6 +169,7 @@ impl Engine {
             server_gen: AtomicU32::new(0),
             attempt: AtomicU32::new(0),
             dialing: Mutex::new(None),
+            server_key: Mutex::new(None),
         });
         let (a, b, c) = (e.clone(), e.clone(), e.clone());
         thread::spawn(move || {
@@ -173,6 +198,21 @@ impl Engine {
         let server = c.server.clone();
         let old = std::mem::replace(&mut *self.cfg.lock().unwrap(), c);
         if old.server != server {
+            self.server_gen.fetch_add(1, SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Chave nova apresentada por um servidor já conhecido.
+    pub fn changed_server(&self) -> Option<String> {
+        self.server_key.lock().unwrap().as_ref().map(|k| fingerprint(&key_digest(k)))
+    }
+
+    /// Só por decisão explícita da pessoa, depois de comparar a impressão digital.
+    pub fn trust_changed_server(&self) -> io::Result<()> {
+        if let Some(k) = self.server_key.lock().unwrap().take() {
+            self.store.remember_server(&self.config().server, &k)?;
+            self.store.log("nova chave do servidor aceite", &k, &self.config().server);
             self.server_gen.fetch_add(1, SeqCst);
         }
         Ok(())
@@ -250,9 +290,17 @@ impl Engine {
                 }
                 continue;
             }
+            *self.server_key.lock().unwrap() = None;
             (self.events)(Event::Online(Online::Connecting));
             let began = Instant::now();
             let _ = self.stay_registered(&server, gen);
+            if self.server_key.lock().unwrap().is_some() {
+                (self.events)(Event::Online(Online::Untrusted));
+                while same() {
+                    thread::sleep(Duration::from_millis(300));
+                }
+                continue;
+            }
             if began.elapsed() > Duration::from_secs(60) {
                 wait = 2;
             }
@@ -269,7 +317,17 @@ impl Engine {
 
     fn dial_server(&self, server: &str) -> io::Result<Secure> {
         let s = TcpStream::connect_timeout(&resolve(server, SERVER_PORT)?, Duration::from_secs(8))?;
-        Secure::handshake(s, &self.me, true, SERVER)
+        let c = Secure::handshake(s, &self.me, true, SERVER)?;
+        match self.store.check_server(server, &c.remote_key) {
+            Trust::Known => {}
+            Trust::New => self.store.remember_server(server, &c.remote_key)?,
+            Trust::Changed => {
+                self.store.log("chave do servidor mudou", &c.remote_key, server);
+                *self.server_key.lock().unwrap() = Some(c.remote_key);
+                return Err(err(SERVER_CHANGED));
+            }
+        }
+        Ok(c)
     }
 
     fn stay_registered(self: &Arc<Self>, server: &str, gen: u32) -> io::Result<()> {
@@ -365,6 +423,10 @@ impl Engine {
 
     fn ask_user(self: &Arc<Self>, mut c: Secure, code: String, name: String, want: Perms) -> io::Result<()> {
         let key = c.remote_key.clone();
+        if !self.config().accept_requests {
+            self.store.log("pedido recusado: pedidos desligados", &key, &name);
+            return c.writer.send(&Msg::Refuse(Refusal::Declined));
+        }
         let Some(busy) = BusyGuard::take(&self.busy) else {
             self.store.log("pedido recusado: ocupado", &key, &name);
             let _ = c.writer.send(&Msg::Refuse(Refusal::Busy));
@@ -374,12 +436,20 @@ impl Engine {
             self.store.log("pedido bloqueado: demasiadas recusas", &key, &name);
             return c.writer.send(&Msg::Refuse(Refusal::TooMany));
         }
+        // Duas chaves com o mesmo ID só acontecem se alguém a tiver fabricado.
+        let trust = self.store.check_peer(id_from_key(&key), &key);
+        if trust == Trust::Changed {
+            self.store.log("pedido bloqueado: chave diferente da conhecida", &key, &name);
+            return c.writer.send(&Msg::Refuse(Refusal::Declined));
+        }
         let (tx, rx) = channel();
         let req = Arc::new(Request {
             id: id_from_key(&key),
             name: name.clone(),
             want,
             code: code.clone(),
+            known: trust == Trust::Known,
+            fingerprint: fingerprint(&key_digest(&key)),
             since: Instant::now(),
             reply: Mutex::new(Some(tx)),
         });
@@ -394,12 +464,7 @@ impl Engine {
                 Err(_) => {}
             }
             // O técnico não envia nada enquanto espera: se há dados ou fim, desistiu.
-            let raw = c.writer.stream();
-            raw.set_read_timeout(Some(Duration::from_millis(1)))?;
-            let gone = match raw.peek(&mut [0]) {
-                Ok(_) => true,
-                Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
-            };
+            let gone = !matches!(readable(c.writer.stream()), Ok(false));
             let dead = ping.elapsed() > Duration::from_secs(3) && {
                 ping = Instant::now();
                 c.writer.send(&Msg::Ping(0)).is_err()
@@ -447,9 +512,11 @@ impl Engine {
             os,
             monitors,
             code,
+            fingerprint: fingerprint(&key_digest(&key)),
             max_file: cfg.max_file_mb.saturating_mul(1 << 20),
             save_dir: self.options.save_dir.clone(),
         };
+        self.store.remember_peer(info.peer_id, &key)?;
         let (me, began) = (self.clone(), Instant::now());
         // Os eventos da sessão só seguem depois de a interface saber que começou.
         let gate = Arc::new(Mutex::new(()));
@@ -544,7 +611,10 @@ impl Engine {
                 "ID não encontrado na rede local. Para ligar pela Internet, indique um servidor nas Definições.",
             ));
         }
-        let mut c = self.dial_server(&server).map_err(|_| err("O servidor de ligação não está disponível."))?;
+        let mut c = self.dial_server(&server).map_err(|e| {
+            let changed = e.to_string() == SERVER_CHANGED;
+            err(if changed { SERVER_CHANGED } else { "O servidor de ligação não está disponível." })
+        })?;
         self.track(attempt, c.writer.stream())?;
         c.writer.send(&Srv::Connect { id })?;
         c.reader.set_timeout(Duration::from_secs(20))?;
@@ -559,7 +629,17 @@ impl Engine {
         if id == Some(self.id()) {
             return Err(err("Esse é o ID deste computador."));
         }
-        let busy = BusyGuard::take(&self.busy).ok_or_else(|| err("Já existe um pedido ou uma sessão em curso."))?;
+        // Uma tentativa acabada de cancelar pode demorar uns segundos a largar a vez.
+        let until = Instant::now() + Duration::from_secs(7);
+        let busy = loop {
+            if let Some(b) = BusyGuard::take(&self.busy) {
+                break b;
+            }
+            if Instant::now() > until || self.attempt.load(SeqCst) != attempt {
+                return Err(err("Já existe um pedido ou uma sessão em curso."));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         self.phase(attempt, Phase::Searching)?;
         let s = self.reach(target, id, attempt)?;
         self.track(attempt, &s)?;
@@ -570,11 +650,26 @@ impl Engine {
             self.store.log("identidade não corresponde ao ID", &c.remote_key, target);
             return Err(err("A identidade do computador remoto não corresponde ao ID. Ligação interrompida."));
         }
+        if self.store.check_peer(id_from_key(&c.remote_key), &c.remote_key) == Trust::Changed {
+            self.store.log("chave diferente da conhecida", &c.remote_key, target);
+            return Err(err("A chave deste computador não é a que já conhecia. Ligação interrompida por segurança."));
+        }
         let code = c.verification_code(true)?;
         c.writer.send(&Msg::Hello { version: VERSION, name: self.config().name, want: Perms::ALL })?;
         self.phase(attempt, Phase::Waiting { code: code.clone() })?;
         c.reader.set_timeout(Duration::from_secs(15))?;
+        let mut heard = Instant::now();
         loop {
+            while !readable(c.writer.stream())? {
+                if self.attempt.load(SeqCst) != attempt {
+                    return Err(err("cancelado"));
+                }
+                if heard.elapsed() > Duration::from_secs(15) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            heard = Instant::now();
             match c.reader.recv_msg()? {
                 Msg::Ping(_) => {}
                 Msg::Refuse(r) => return Err(err(refusal(r))),

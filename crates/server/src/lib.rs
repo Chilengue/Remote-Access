@@ -71,9 +71,9 @@ impl State {
     }
 }
 
-pub fn serve(listener: TcpListener) {
+pub fn serve(listener: TcpListener, me: Identity) {
     let state = Shared::default();
-    let me = Arc::new(Identity::generate());
+    let me = Arc::new(me);
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             thread::sleep(Duration::from_millis(50));

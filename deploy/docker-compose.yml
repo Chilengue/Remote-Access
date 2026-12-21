@@ -1,0 +1,24 @@
+# Na pasta deploy:  docker compose up -d --build
+# Impressão digital:  docker compose logs servidor
+services:
+  servidor:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: remote-access-server
+    restart: unless-stopped
+    ports:
+      - "47112:47112/tcp"
+    volumes:
+      - chave:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      nofile: 8192
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  chave:

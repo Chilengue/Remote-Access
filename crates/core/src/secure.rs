@@ -46,6 +46,18 @@ pub fn id_from_key(public: &[u8]) -> u32 {
     (u64::from_be_bytes(h[..8].try_into().unwrap()) % 900_000_000) as u32 + 100_000_000
 }
 
+/// SHA-256 da chave pública: é isto que se memoriza para reconhecer alguém.
+pub fn key_digest(public: &[u8]) -> String {
+    let h = Sha256::new().chain_update(b"remote-access key").chain_update(public).finalize();
+    h.iter().map(|b| format!("{b:02X}")).collect()
+}
+
+/// Forma curta (128 bits) para duas pessoas compararem.
+pub fn fingerprint(digest: &str) -> String {
+    let d: Vec<char> = digest.chars().take(32).collect();
+    d.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
+}
+
 pub struct Reader {
     stream: TcpStream,
     noise: Arc<snow::StatelessTransportState>,

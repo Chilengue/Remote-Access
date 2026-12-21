@@ -21,6 +21,8 @@ const CHUNK: usize = 48 * 1024;
 const WINDOW: u64 = 768 * 1024;
 const MAX_OFFERS: usize = 20;
 pub const MAX_CHAT: usize = 4000;
+/// Tem de caber no limite de mensagem do computador remoto.
+const MAX_CLIPBOARD: usize = 100_000;
 
 /// Imagem parcial já descodificada (RGBA).
 pub struct Patch {
@@ -106,6 +108,8 @@ pub struct Info {
     pub os: String,
     pub monitors: Vec<String>,
     pub code: String,
+    /// Impressão digital da chave do outro computador.
+    pub fingerprint: String,
     pub max_file: u64,
     pub save_dir: PathBuf,
 }
@@ -169,6 +173,8 @@ impl Session {
             let c = s.clone();
             thread::spawn(move || c.capture_loop());
         }
+        let d = s.clone();
+        thread::spawn(move || d.clipboard_loop());
         Ok(s)
     }
 
@@ -225,6 +231,18 @@ impl Session {
     pub fn chat(&self, text: &str) {
         if self.perms().chat {
             self.send(Msg::Chat(clean_text(text, MAX_CHAT)));
+        }
+    }
+
+    /// Envia o texto copiado depois de a sessão começar, nunca o que já lá estava.
+    fn clipboard_loop(&self) {
+        while !self.is_closed() {
+            let on = self.perms().clipboard;
+            let text = self.injector.lock().unwrap().copied(self.info.host);
+            if let Some(t) = text.filter(|t| on && !t.is_empty() && t.len() <= MAX_CLIPBOARD) {
+                self.send(Msg::Clipboard(t));
+            }
+            thread::sleep(Duration::from_millis(300));
         }
     }
 
@@ -357,6 +375,13 @@ impl Session {
             Msg::Chat(t) => {
                 if self.perms().chat {
                     (self.sink)(SessionEvent::Chat(clean_text(&t, MAX_CHAT)));
+                }
+            }
+            Msg::Clipboard(t) => {
+                // Com o cadeado das permissões: nada entra depois de revogar.
+                let p = self.perms.lock().unwrap();
+                if p.clipboard && t.len() <= MAX_CLIPBOARD && !self.is_closed() {
+                    self.injector.lock().unwrap().paste(&t);
                 }
             }
             Msg::FileOffer { .. }

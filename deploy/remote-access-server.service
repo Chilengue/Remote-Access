@@ -1,0 +1,38 @@
+[Unit]
+Description=Servidor Remote Access (IDs e encaminhamento cifrado)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/remote-access-server --port 47112 --key /var/lib/remote-access-server/remote-access-server.key
+Restart=always
+RestartSec=2
+LimitNOFILE=8192
+
+# Utilizador próprio, sem privilégios. A chave fica em /var/lib/remote-access-server.
+DynamicUser=yes
+StateDirectory=remote-access-server
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

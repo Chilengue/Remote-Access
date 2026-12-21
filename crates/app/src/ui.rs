@@ -2,33 +2,45 @@
 //! computador remoto, um painel pequeno sempre visível.
 use eframe::egui::{self, *};
 use ra_core::format_id;
+use ra_core::secure::{fingerprint, key_digest};
 use ra_core::proto::{self, Input, Perms, Quality};
-use remote_access::config::{Config, Entry};
+use remote_access::config::{Config, Entry, Known};
 use remote_access::net::{Engine, Event, Online, Phase, Request};
 use remote_access::session::{FileState, Patch, Session, SessionEvent, Transfer, MAX_CHAT};
 use remote_access::win;
+use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const HOME_SIZE: [f32; 2] = [420.0, 520.0];
-const HOST_SIZE: [f32; 2] = [340.0, 470.0];
+pub const HOME_SIZE: [f32; 2] = [940.0, 600.0];
+/// A janela não encolhe abaixo disto fora de uma sessão.
+pub const HOME_MIN: [f32; 2] = [760.0, 500.0];
+const HOST_SIZE: [f32; 2] = [340.0, 600.0];
 const HOST_SMALL: [f32; 2] = [340.0, 92.0];
 
-const INK: Color32 = Color32::from_rgb(27, 38, 49);
-const SOFT: Color32 = Color32::from_rgb(95, 108, 120);
-const BG: Color32 = Color32::from_rgb(243, 246, 247);
-const LINE: Color32 = Color32::from_rgb(215, 222, 226);
-const ACCENT: Color32 = Color32::from_rgb(13, 92, 99);
-const DANGER: Color32 = Color32::from_rgb(179, 38, 30);
-const LIVE: Color32 = Color32::from_rgb(196, 84, 12);
-const GOOD: Color32 = Color32::from_rgb(34, 122, 74);
+const INK: Color32 = Color32::from_rgb(232, 234, 238);
+const SOFT: Color32 = Color32::from_rgb(157, 163, 175);
+const BG: Color32 = Color32::from_rgb(22, 24, 29);
+const PANEL: Color32 = Color32::from_rgb(30, 33, 40);
+const FIELD: Color32 = Color32::from_rgb(15, 17, 21);
+const HOVER: Color32 = Color32::from_rgb(37, 41, 50);
+const GREY: Color32 = Color32::from_rgb(49, 54, 65);
+const LINE: Color32 = Color32::from_rgb(52, 57, 68);
+/// Azul para texto e ícones; `FILL` é para fundos com letra branca.
+const ACCENT: Color32 = Color32::from_rgb(118, 164, 255);
+const FILL: Color32 = Color32::from_rgb(45, 106, 230);
+const DANGER: Color32 = Color32::from_rgb(196, 48, 54);
+const BAD: Color32 = Color32::from_rgb(255, 128, 124);
+const LIVE: Color32 = Color32::from_rgb(240, 180, 82);
+const GOOD: Color32 = Color32::from_rgb(92, 204, 140);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Home,
+    Security,
     Settings,
     History,
     Help,
@@ -71,15 +83,17 @@ pub struct App {
     draft: Config,
     max_mb: String,
     history: Vec<Entry>,
+    known: Known,
 }
 
 pub fn style(ctx: &Context) {
-    ctx.set_theme(Theme::Light);
+    ctx.set_theme(Theme::Dark);
+    ctx.send_viewport_cmd(ViewportCommand::SetTheme(SystemTheme::Dark));
     // Letra do próprio Windows: integra-se melhor e não pesa no executável.
     let mut f = FontDefinitions::default();
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts");
     for (name, file) in [("ui", "segoeui.ttf"), ("bold", "seguisb.ttf")] {
-        let family = if name == "ui" { FontFamily::Proportional } else { FontFamily::Name("bold".into()) };
+        let family = if name == "ui" { FontFamily::Proportional } else { FontFamily::Name(name.into()) };
         let fallback = f.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         let list = f.families.entry(family).or_insert(fallback);
         if let Ok(b) = std::fs::read(dir.join(file)) {
@@ -88,7 +102,7 @@ pub fn style(ctx: &Context) {
         }
     }
     ctx.set_fonts(f);
-    ctx.style_mut_of(Theme::Light, |s| {
+    ctx.style_mut_of(Theme::Dark, |s| {
         use TextStyle::*;
         for (t, size) in [(Small, 12.0), (Body, 14.5), (Button, 14.5), (Heading, 20.0)] {
             s.text_styles.insert(t, FontId::proportional(size));
@@ -98,10 +112,12 @@ pub fn style(ctx: &Context) {
         s.spacing.interact_size.y = 30.0;
         let v = &mut s.visuals;
         v.panel_fill = BG;
-        v.window_fill = Color32::WHITE;
+        v.window_fill = PANEL;
+        v.window_stroke.color = LINE;
+        v.extreme_bg_color = FIELD;
         v.override_text_color = None;
         v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = ACCENT;
+        v.selection.bg_fill = FILL;
         v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
         v.widgets.noninteractive.fg_stroke.color = INK;
         v.widgets.noninteractive.bg_stroke.color = LINE;
@@ -109,10 +125,13 @@ pub fn style(ctx: &Context) {
             w.corner_radius = CornerRadius::same(5);
             w.fg_stroke.color = INK;
         }
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(228, 234, 236);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(228, 234, 236);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(214, 224, 227);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        v.widgets.inactive.weak_bg_fill = GREY;
+        v.widgets.inactive.bg_fill = GREY;
+        v.widgets.inactive.bg_stroke = Stroke::NONE;
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 68, 82);
+        v.widgets.hovered.bg_stroke = Stroke::NONE;
+        v.window_corner_radius = CornerRadius::same(6);
+        v.menu_corner_radius = CornerRadius::same(6);
     });
 }
 
@@ -121,7 +140,7 @@ fn bold(t: impl Into<String>, size: f32) -> RichText {
 }
 
 fn soft(t: impl Into<String>) -> RichText {
-    RichText::new(t).color(SOFT).size(13.0)
+    RichText::new(t).color(SOFT).size(13.5)
 }
 
 fn solid(t: &str, fill: Color32) -> Button<'static> {
@@ -130,15 +149,221 @@ fn solid(t: &str, fill: Color32) -> Button<'static> {
 
 fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(8)
-        .inner_margin(16)
+        .fill(PANEL)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
         })
         .inner
+}
+
+/// Campo de texto com contorno visível, destacado quando está ativo.
+fn field(ui: &mut Ui, on: bool, edit: TextEdit) -> Response {
+    ui.scope(|ui| {
+        let v = ui.visuals_mut();
+        v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
+        v.selection.bg_fill = Color32::from_rgb(38, 79, 160);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 99, 115));
+        ui.add_enabled(on, edit)
+    })
+    .inner
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Eye,
+    Mouse,
+    Folder,
+    Chat,
+    Lock,
+    Star(bool),
+    Copy,
+    Check,
+    Screen,
+    Help,
+    Clock,
+    Sliders,
+}
+
+/// Ícones em traço, desenhados em código: nítidos em qualquer escala.
+fn icon(p: &Painter, c: Pos2, s: f32, i: Icon, col: Color32) {
+    let st = Stroke::new((s / 13.0).max(1.2), col);
+    let at = |x: f32, y: f32| c + vec2(x, y) * s;
+    let line = |pts: &[(f32, f32)]| {
+        p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), st));
+    };
+    let frame = |x0, y0, x1, y1, r: f32| {
+        let q = egui::Rect::from_min_max(at(x0, y0), at(x1, y1));
+        p.rect_stroke(q, r * s, st, StrokeKind::Middle);
+    };
+    match i {
+        Icon::Eye => {
+            let lid = |k: f32| -> Vec<(f32, f32)> {
+                (0..=12).map(|n| n as f32 / 12.0).map(|t| (t - 0.5, k * (t * PI).sin())).collect()
+            };
+            line(&lid(0.3));
+            line(&lid(-0.3));
+            p.circle_filled(c, s * 0.13, col);
+        }
+        Icon::Mouse => {
+            frame(-0.28, -0.45, 0.28, 0.45, 0.27);
+            line(&[(0.0, -0.28), (0.0, -0.08)]);
+        }
+        Icon::Folder => line(&[
+            (-0.45, 0.35), (-0.45, -0.35), (-0.12, -0.35), (0.0, -0.2), (0.45, -0.2), (0.45, 0.35), (-0.45, 0.35),
+        ]),
+        Icon::Chat => {
+            line(&[
+                (-0.45, -0.36), (0.45, -0.36), (0.45, 0.2), (-0.05, 0.2), (-0.25, 0.42), (-0.25, 0.2), (-0.45, 0.2),
+                (-0.45, -0.36),
+            ]);
+        }
+        Icon::Lock => {
+            p.rect_filled(egui::Rect::from_min_max(at(-0.36, -0.06), at(0.36, 0.46)), 0.06 * s, col);
+            let mut v = vec![(-0.23, -0.06)];
+            v.extend((0..=10).map(|n| PI * n as f32 / 10.0).map(|a| (-0.23 * a.cos(), -0.2 - 0.25 * a.sin())));
+            v.push((0.23, -0.06));
+            line(&v);
+        }
+        Icon::Star(full) => {
+            let tip = |n: i32| {
+                let a = PI * (n as f32 / 5.0 - 0.5);
+                let k = if n % 2 == 0 { 0.5 } else { 0.21 };
+                at(k * a.cos(), k * a.sin())
+            };
+            let v: Vec<Pos2> = (0..10).map(tip).collect();
+            if full {
+                // A estrela não é convexa: um triângulo do centro a cada lado.
+                let mut m = Mesh::default();
+                m.colored_vertex(c, col);
+                v.iter().for_each(|q| m.colored_vertex(*q, col));
+                (0..10).for_each(|n| m.add_triangle(0, n + 1, (n + 1) % 10 + 1));
+                p.add(Shape::mesh(m));
+            }
+            p.add(Shape::closed_line(v, st));
+        }
+        Icon::Copy => {
+            frame(-0.18, -0.18, 0.44, 0.44, 0.08);
+            line(&[(-0.2, 0.2), (-0.42, 0.2), (-0.42, -0.42), (0.2, -0.42), (0.2, -0.2)]);
+        }
+        Icon::Check => line(&[(-0.4, 0.02), (-0.12, 0.32), (0.42, -0.3)]),
+        Icon::Screen => {
+            frame(-0.5, -0.4, 0.5, 0.25, 0.05);
+            line(&[(0.0, 0.25), (0.0, 0.42)]);
+            line(&[(-0.2, 0.42), (0.2, 0.42)]);
+        }
+        Icon::Help => {
+            p.circle_stroke(c, 0.46 * s, st);
+            p.text(c, Align2::CENTER_CENTER, "?", FontId::proportional(s * 0.72), col);
+        }
+        Icon::Clock => {
+            p.circle_stroke(c, 0.46 * s, st);
+            line(&[(0.0, -0.26), (0.0, 0.03), (0.2, 0.14)]);
+        }
+        Icon::Sliders => {
+            for (y, x) in [(-0.32, 0.18), (0.0, -0.2), (0.32, 0.05)] {
+                line(&[(-0.46, y), (0.46, y)]);
+                p.circle_filled(at(x, y), 0.13 * s, col);
+            }
+        }
+    }
+}
+
+fn semi(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+/// Texto numa linha, cortado se não couber.
+fn cell(p: &Painter, at: Pos2, a: Align2, t: &str, font: FontId, c: Color32, width: f32) {
+    let mut job = text::LayoutJob::simple_singleline(t.into(), font, c);
+    job.wrap = text::TextWrapping::truncate_at_width(width);
+    let g = p.layout_job(job);
+    p.galley(a.anchor_size(at, g.size()).min, g, c);
+}
+
+/// Botão só com ícone; `name` aparece ao passar o rato e nos leitores de ecrã.
+fn icon_button(ui: &mut Ui, i: Icon, name: &str, col: Color32) -> Response {
+    let (q, r) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+    if r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(q, 4.0, GREY);
+    }
+    icon(ui.painter(), q.center(), 16.0, i, col);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    r.on_hover_text(name)
+}
+
+/// Interruptor desenhado à direita de `q`.
+fn knob(p: &Painter, q: egui::Rect, k: f32, enabled: bool) {
+    let s = egui::Rect::from_center_size(q.right_center() - vec2(18.0, 0.0), vec2(34.0, 18.0));
+    let fade = if enabled { 1.0 } else { 0.45 };
+    p.rect_filled(s, 9.0, Color32::from_rgb(84, 91, 106).lerp_to_gamma(FILL, k).gamma_multiply(fade));
+    let x = egui::lerp(s.left() + 9.0..=s.right() - 9.0, k);
+    p.circle_filled(pos2(x, s.center().y), 6.5, Color32::WHITE.gamma_multiply(fade));
+}
+
+/// Linha com ícone, nome e interruptor. Toda a linha responde ao clique.
+fn switch(ui: &mut Ui, on: &mut bool, enabled: bool, i: Option<Icon>, name: &str, height: f32) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (q, mut r) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    let k = ui.ctx().animate_bool_with_time(r.id, *on, 0.1);
+    let p = ui.painter();
+    if (r.hovered() || r.has_focus()) && enabled {
+        p.rect_filled(q.expand2(vec2(6.0, 0.0)), 4.0, HOVER);
+    }
+    let ink = if enabled || *on { INK } else { SOFT };
+    let mut x = q.left();
+    if let Some(i) = i {
+        icon(p, pos2(x + 9.0, q.center().y), 16.0, i, SOFT);
+        x += 28.0;
+    }
+    cell(p, pos2(x, q.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), ink, q.right() - 46.0 - x);
+    knob(p, q, k, enabled);
+    let value = *on;
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, value, name));
+    r
+}
+
+/// As permissões, iguais no pedido e durante a sessão. `want` é o que foi pedido.
+fn permissions(ui: &mut Ui, p: &mut Perms, want: Perms, live: bool, height: f32) {
+    switch(ui, &mut p.view, live, Some(Icon::Eye), "Ver o ecrã", height);
+    let see = p.view;
+    switch(ui, &mut p.control, want.control && see, Some(Icon::Mouse), "Controlar rato e teclado", height);
+    switch(ui, &mut p.clipboard, want.clipboard, Some(Icon::Copy), "Copiar e colar texto", height)
+        .on_hover_text("O texto que copiar durante a sessão fica disponível no outro computador.");
+    switch(ui, &mut p.files, want.files, Some(Icon::Folder), "Transferir ficheiros", height);
+    switch(ui, &mut p.chat, want.chat, Some(Icon::Chat), "Trocar mensagens", height);
+    if !p.view {
+        p.control = false;
+    }
+}
+
+/// Linha de definições: nome à esquerda, conteúdo à direita.
+fn row(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.label(name);
+        ui.with_layout(Layout::right_to_left(Align::Center), add);
+    });
+}
+
+fn title(ui: &mut Ui, t: &str) {
+    ui.label(bold(t, 18.0));
+    ui.add_space(6.0);
+}
+
+/// Cabeçalho de uma tabela: (texto, posição relativa, alinhamento).
+fn header(ui: &mut Ui, cols: &[(&str, f32, Align2)]) {
+    let (q, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let p = ui.painter();
+    for (t, x, a) in cols {
+        p.text(pos2(q.left() + x, q.center().y), *a, t, FontId::proportional(12.5), SOFT);
+    }
+    p.hline(q.x_range(), q.bottom(), Stroke::new(1.0_f32, LINE));
 }
 
 fn dot(ui: &mut Ui, c: Color32) {
@@ -193,7 +418,8 @@ impl App {
             copied: -10.0,
             max_mb: draft.max_file_mb.to_string(),
             draft,
-            history: Vec::new(),
+            history: e.store.history(),
+            known: e.store.known(),
             e,
         }
     }
@@ -258,6 +484,7 @@ impl App {
             // Aviso permanente: por cima de tudo e sem botão de minimizar.
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
             ctx.send_viewport_cmd(ViewportCommand::EnableButtons { close: true, minimized: false, maximize: false });
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(HOST_SMALL.into()));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(HOST_SIZE.into()));
         } else {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(1180.0, 740.0)));
@@ -294,12 +521,14 @@ impl App {
             SessionEvent::Ended(m) => {
                 win::capture_keys(None);
                 self.live = None;
+                self.history = self.e.store.history();
                 self.notice = Some((m, false));
                 for c in [
                     ViewportCommand::Fullscreen(false),
                     ViewportCommand::Maximized(false),
                     ViewportCommand::WindowLevel(WindowLevel::Normal),
                     ViewportCommand::EnableButtons { close: true, minimized: true, maximize: true },
+                    ViewportCommand::MinInnerSize(HOME_MIN.into()),
                     ViewportCommand::InnerSize(HOME_SIZE.into()),
                 ] {
                     ctx.send_viewport_cmd(c);
@@ -317,85 +546,338 @@ impl App {
         }
     }
 
-    // ---------- ecrã inicial ----------
+    fn open(&mut self, p: Page) {
+        if self.page != p {
+            self.page = p;
+            self.notice = None;
+            self.history = self.e.store.history();
+            self.known = self.e.store.known();
+        }
+    }
 
-    fn home(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(bold("Este computador", 15.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (c, t) = match self.online {
-                        Online::LanOnly => (GOOD, "Rede local"),
-                        Online::Connecting => (LIVE, "A ligar ao servidor…"),
-                        Online::Yes => (GOOD, "Online"),
-                        Online::Denied => (DANGER, "ID recusado pelo servidor"),
-                    };
-                    ui.label(soft(t));
-                    dot(ui, c);
-                });
-            });
+    /// Coluna fixa: este computador (quem me pode aceder) e as páginas.
+    fn nav(&mut self, ctx: &Context) {
+        let f = Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18, 18));
+        SidePanel::left("nav").exact_width(264.0).resizable(false).frame(f).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(soft("O seu ID"));
             let id = format_id(self.e.id());
             ui.horizontal(|ui| {
-                ui.add(Label::new(bold(&id, 36.0).color(ACCENT)).selectable(true));
+                ui.add(Label::new(bold(&id, 29.0)).selectable(true));
+                let copied = ui.input(|i| i.time) - self.copied < 1.5;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let now = ui.input(|i| i.time);
-                    let recent = now - self.copied < 1.5;
-                    if ui.button(if recent { "Copiado" } else { "Copiar" }).clicked() {
+                    let (i, t, c) = if copied { (Icon::Check, "Copiado", GOOD) } else { (Icon::Copy, "Copiar ID", SOFT) };
+                    if icon_button(ui, i, t, c).clicked() {
                         ui.ctx().copy_text(id.clone());
-                        self.copied = now;
+                        self.copied = ui.input(|i| i.time);
                         ui.ctx().request_repaint_after(Duration::from_millis(1600));
                     }
                 });
             });
-            ui.label(soft(format!("{}. Partilhe este ID com quem o vai ajudar.", self.e.config().name)));
-        });
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            ui.label(bold("Ligar a outro computador", 15.0));
-            let waiting = self.phase.is_some();
+            ui.add(Label::new(RichText::new(self.e.config().name).size(13.5)).truncate());
+            let (c, t, more) = match self.online {
+                Online::LanOnly => (LIVE, "Só na rede local", "Para usar pela Internet, indique um servidor nas Definições."),
+                Online::Connecting => (LIVE, "A ligar ao servidor…", "A tentar contactar o servidor."),
+                Online::Yes => (GOOD, "Disponível pela Internet", "Ligado ao servidor."),
+                Online::Denied => (BAD, "Recusado pelo servidor", "O servidor recusou este ID."),
+                Online::Untrusted => (BAD, "Servidor não confirmado", "A identidade do servidor mudou. Veja Segurança."),
+            };
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 108.0;
-                let r = ui.add_enabled(
-                    !waiting,
-                    TextEdit::singleline(&mut self.target)
-                        .hint_text("ID do computador remoto")
-                        .font(FontId::proportional(18.0))
-                        .margin(vec2(10.0, 8.0))
-                        .char_limit(120)
-                        .desired_width(w - 20.0),
-                );
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let b = solid(if waiting { "Cancelar" } else { "Conectar" }, if waiting { SOFT } else { ACCENT });
-                let go = ui.add_sized([100.0, 38.0], b).clicked();
-                if waiting && go {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                dot(ui, c);
+                ui.label(soft(t)).on_hover_text(more);
+            });
+            ui.add_space(10.0);
+            let mut on = self.e.config().accept_requests;
+            let r = switch(ui, &mut on, true, None, "Permitir que me acedam", 34.0);
+            if r.on_hover_text("Cada pedido precisa sempre da sua autorização. Desligado, são recusados sem aviso.").changed() {
+                let mut c = self.e.config();
+                c.accept_requests = on;
+                self.store(c);
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            for (p, i, t) in [
+                (Page::Home, Icon::Screen, "Computadores"),
+                (Page::History, Icon::Clock, "Histórico"),
+                (Page::Security, Icon::Lock, "Segurança"),
+                (Page::Settings, Icon::Sliders, "Definições"),
+                (Page::Help, Icon::Help, "Ajuda"),
+            ] {
+                let (q, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                let on = self.page == p;
+                if on || r.hovered() || r.has_focus() {
+                    ui.painter().rect_filled(q.expand2(vec2(8.0, 0.0)), 4.0, if on { GREY } else { HOVER });
+                }
+                let (a, b) = if on { (ACCENT, INK) } else { (SOFT, Color32::from_rgb(205, 209, 217)) };
+                icon(ui.painter(), q.left_center() + vec2(10.0, 0.0), 16.0, i, a);
+                ui.painter().text(q.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, t, FontId::proportional(14.0), b);
+                r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, t));
+                if r.clicked() {
+                    self.open(p);
+                }
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.label(soft(concat!("Versão ", env!("CARGO_PKG_VERSION"))));
+            });
+        });
+    }
+
+    /// Guarda uma alteração feita fora das Definições, sem perder o rascunho delas.
+    fn store(&mut self, c: Config) {
+        self.draft.favorites = c.favorites.clone();
+        self.draft.accept_requests = c.accept_requests;
+        if self.e.set_config(c).is_err() {
+            self.notice = Some(("Não foi possível guardar a alteração.".into(), true));
+        }
+    }
+
+    // ---------- ecrã inicial ----------
+
+    fn home(&mut self, ui: &mut Ui) {
+        title(ui, "Aceder a outro computador");
+        let waiting = self.phase.is_some();
+        ui.horizontal(|ui| {
+            let id = Id::new("id-remoto");
+            let edit = TextEdit::singleline(&mut self.target)
+                .id(id)
+                .hint_text("ID ou endereço do computador")
+                .font(FontId::proportional(18.0))
+                .margin(vec2(14.0, 9.0))
+                .char_limit(120)
+                .desired_width(ui.available_width() - 128.0 - 28.0);
+            let r = field(ui, !waiting, edit);
+            if r.changed() {
+                self.group_digits(ui.ctx(), id);
+            }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let size = [120.0, 43.0];
+            if waiting {
+                if ui.add_sized(size, Button::new("Cancelar")).clicked() {
                     self.e.cancel();
                     self.phase = None;
-                } else if !waiting && (go || enter) {
-                    self.request();
                 }
+            } else if ui.add_sized(size, solid("Ligar", FILL)).clicked() || enter {
+                self.request();
+            }
+        });
+        self.progress(ui);
+        ui.add_space(18.0);
+        self.desks(ui);
+    }
+
+    /// Estado do pedido, sempre no mesmo sítio por baixo do campo.
+    fn progress(&mut self, ui: &mut Ui) {
+        let Some(phase) = &self.phase else {
+            match &self.notice {
+                Some((m, bad)) => ui.label(RichText::new(m).color(if *bad { BAD } else { INK })),
+                None => ui.label(soft("A outra pessoa recebe o pedido e decide o que autoriza.")),
+            };
+            return;
+        };
+        if let Phase::Waiting { code } = phase {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(Spinner::new().size(16.0).color(ACCENT));
+                    ui.label("À espera de autorização. Código de verificação:");
+                    ui.label(bold(code, 22.0));
+                });
+                ui.label(soft("Confirme com a outra pessoa que o código é igual no ecrã dela."));
             });
-            match &self.phase {
-                Some(Phase::Waiting { code }) => {
-                    ui.label("À espera de autorização no computador remoto.");
-                    ui.horizontal(|ui| {
-                        ui.label(soft("Código de verificação"));
-                        ui.label(bold(code, 18.0));
-                    });
-                    ui.label(soft("Confirme por telefone que a outra pessoa vê o mesmo código."));
+        } else {
+            ui.horizontal(|ui| {
+                ui.add(Spinner::new().size(14.0).color(ACCENT));
+                ui.label(if *phase == Phase::Searching { "A procurar o computador…" } else { "A criar a ligação cifrada…" });
+            });
+        }
+    }
+
+    /// Mostra o ID em grupos de três enquanto se escreve.
+    fn group_digits(&mut self, ctx: &Context, field: Id) {
+        if !self.target.chars().all(|c| c.is_ascii_digit() || c == ' ') {
+            return;
+        }
+        let d: Vec<char> = self.target.chars().filter(|c| *c != ' ').take(9).collect();
+        let t = d.chunks(3).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+        if t == self.target {
+            return;
+        }
+        // O cursor fica depois do mesmo algarismo em que estava.
+        if let Some(mut s) = TextEdit::load_state(ctx, field) {
+            if let Some(r) = s.cursor.char_range() {
+                let before = self.target.chars().take(r.primary.index).filter(|c| *c != ' ').count().min(d.len());
+                let at = before + before.saturating_sub(1) / 3;
+                s.cursor.set_char_range(Some(text::CCursorRange::one(text::CCursor::new(at))));
+                s.store(ctx, field);
+            }
+        }
+        self.target = t;
+    }
+
+    /// Computadores a que já acedi, com os favoritos primeiro.
+    fn desks(&mut self, ui: &mut Ui) {
+        let fav = self.e.config().favorites;
+        let mut list: Vec<(u32, String, String)> = fav.iter().map(|(id, n)| (*id, n.clone(), String::new())).collect();
+        for h in self.history.iter().filter(|h| !h.hosted) {
+            if let Some(l) = list.iter_mut().find(|l| l.0 == h.peer) {
+                if l.2.is_empty() {
+                    l.2 = h.when.clone();
                 }
-                Some(p) => {
-                    ui.horizontal(|ui| {
-                        ui.add(Spinner::new().size(14.0).color(ACCENT));
-                        ui.label(if *p == Phase::Searching { "A procurar…" } else { "A negociar ligação…" });
-                    });
+            } else {
+                list.push((h.peer, h.name.clone(), h.when.clone()));
+            }
+        }
+        ui.label(bold("Computadores", 15.0));
+        let w = ui.available_width();
+        let (ids, last, end) = (w * 0.44, w * 0.64, w - 8.0);
+        if list.is_empty() {
+            ui.add_space(6.0);
+            ui.label(soft("Ainda não acedeu a nenhum computador. Os que usar ficam guardados aqui."));
+            return;
+        }
+        header(
+            ui,
+            &[("Nome", 40.0, Align2::LEFT_CENTER), ("ID", ids, Align2::LEFT_CENTER), ("Última sessão", last, Align2::LEFT_CENTER)],
+        );
+        let (mut call, mut star) = (None, None);
+        let free = self.phase.is_none();
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (id, name, when) in &list {
+                let (q, all) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                let p = ui.painter().clone();
+                if all.contains_pointer() {
+                    p.rect_filled(q, 4.0, HOVER);
                 }
-                None => {
-                    if let Some((m, bad)) = &self.notice {
-                        ui.label(RichText::new(m).color(if *bad { DANGER } else { INK }));
-                    }
+                let shown = if name.is_empty() { "Sem nome" } else { name };
+                let y = q.center().y;
+                let font = FontId::proportional(14.0);
+                cell(&p, pos2(q.left() + 40.0, y), Align2::LEFT_CENTER, shown, semi(14.0), INK, ids - 52.0);
+                cell(&p, pos2(q.left() + ids, y), Align2::LEFT_CENTER, &format_id(*id), font.clone(), INK, 120.0);
+                cell(&p, pos2(q.left() + last, y), Align2::LEFT_CENTER, when, font, SOFT, end - last - 84.0);
+                p.hline(q.x_range(), q.bottom(), Stroke::new(1.0_f32, LINE.gamma_multiply(0.6)));
+
+                let on = fav.iter().any(|f| f.0 == *id);
+                let at = egui::Rect::from_center_size(pos2(q.left() + 18.0, y), vec2(28.0, 28.0));
+                let r = ui.interact(at, Id::new(("estrela", id)), Sense::click());
+                let hot = on || r.hovered() || r.has_focus();
+                icon(&p, at.center(), 15.0, Icon::Star(on), if hot { LIVE } else { Color32::from_rgb(104, 111, 126) });
+                let t = if on { "Retirar dos favoritos" } else { "Juntar aos favoritos" };
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("{t}: {shown}")));
+                if r.on_hover_text(t).clicked() {
+                    star = Some((*id, name.clone()));
+                }
+
+                let at = egui::Rect::from_min_size(pos2(q.left() + end - 72.0, y - 15.0), vec2(72.0, 30.0));
+                let r = ui.add_enabled_ui(free, |ui| ui.put(at, Button::new("Ligar"))).inner;
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, free, format!("Ligar a {shown}")));
+                if r.clicked() {
+                    call = Some(*id);
                 }
             }
         });
+        if let Some((id, name)) = star {
+            let mut c = self.e.config();
+            let n = c.favorites.len();
+            c.favorites.retain(|f| f.0 != id);
+            if c.favorites.len() == n {
+                c.favorites.push((id, name));
+            }
+            self.store(c);
+        }
+        if let Some(id) = call {
+            self.target = format_id(id);
+            self.request();
+        }
+    }
+
+    fn security(&mut self, ui: &mut Ui) {
+        let mine = fingerprint(&key_digest(&self.e.me.public));
+        let code = |ui: &mut Ui, t: String| {
+            ui.add(Label::new(RichText::new(t).monospace().size(15.0)).selectable(true));
+        };
+        let mut result = None;
+        title(ui, "Segurança");
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if let Some(new) = self.e.changed_server() {
+                card(ui, |ui| {
+                    ui.label(bold("A identidade do servidor mudou", 17.0).color(BAD));
+                    ui.label(
+                        "Pode ser um servidor reinstalado ou alguém a fazer-se passar por ele. \
+                         Pergunte a quem o gere se a impressão digital é esta:",
+                    );
+                    code(ui, new);
+                    if ui.add(solid("Confirmei, confiar nesta chave", DANGER)).clicked() {
+                        result = Some((self.e.trust_changed_server(), "Nova chave do servidor guardada."));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            card(ui, |ui| {
+                ui.label(bold("Este computador", 17.0));
+                ui.label("Impressão digital da chave");
+                code(ui, mine.clone());
+                if ui.button("Copiar impressão digital").clicked() {
+                    ui.ctx().copy_text(mine.clone());
+                }
+                ui.label(soft(
+                    "A chave privada fica neste computador, cifrada pelo Windows para a sua conta. \
+                     O ID é calculado a partir da chave pública.",
+                ));
+            });
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                ui.label(bold("Como a sessão é protegida", 17.0));
+                for (t, b) in [
+                    (
+                        "Cifra de ponta a ponta",
+                        "Protocolo Noise XX com X25519, ChaCha20-Poly1305 e BLAKE2s. Cada sessão usa chaves novas.",
+                    ),
+                    (
+                        "Código de verificação",
+                        "Seis algarismos iguais nos dois ecrãs mostram que não há ninguém pelo meio.",
+                    ),
+                    (
+                        "Chaves memorizadas",
+                        "Se a chave de um computador ou servidor conhecido mudar, a ligação é recusada.",
+                    ),
+                    (
+                        "Autorização obrigatória",
+                        "Nada começa sem alguém aceitar, e as permissões podem ser retiradas a qualquer momento.",
+                    ),
+                ] {
+                    ui.add_space(2.0);
+                    ui.label(bold(t, 14.5));
+                    ui.label(soft(b));
+                }
+            });
+            ui.add_space(4.0);
+            card(ui, |ui| {
+                let k = &self.known;
+                ui.label(bold("Chaves conhecidas", 17.0));
+                let server = self.e.config().server;
+                if let Some(d) = k.servers.get(&server) {
+                    ui.label(format!("Servidor {server}"));
+                    code(ui, fingerprint(d));
+                }
+                ui.label(match k.peers.len() {
+                    0 => "Nenhum computador memorizado.".into(),
+                    1 => "1 computador memorizado.".into(),
+                    n => format!("{n} computadores memorizados."),
+                });
+                if !k.peers.is_empty() && ui.button("Esquecer computadores").clicked() {
+                    result = Some((self.e.store.forget_peers(), "Os computadores memorizados foram esquecidos."));
+                }
+            });
+        });
+        if let Some((r, ok)) = result {
+            self.known = self.e.store.known();
+            self.notice = Some(match r {
+                Ok(()) => (ok.into(), false),
+                Err(_) => ("Não foi possível guardar a alteração.".into(), true),
+            });
+        }
     }
 
     fn request(&mut self) {
@@ -412,45 +894,52 @@ impl App {
     }
 
     fn consent(&mut self, ui: &mut Ui) {
-        let Some((r, p)) = &mut self.incoming else { return };
+        let Some((r, mut p)) = self.incoming.clone() else { return };
         let mut answer = None;
+        title(ui, "Pedido de acesso a este computador");
         card(ui, |ui| {
-            ui.label(bold("Pedido de acesso a este computador", 17.0));
-            let who = if r.name.is_empty() { "Sem nome" } else { &r.name };
-            ui.label(format!("{who}, ID {}", format_id(r.id)));
-            ui.label(soft("O nome é escolhido por quem pede. Aceite apenas se estava à espera deste contacto."));
-            ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Código de verificação");
-                ui.label(bold(&r.code, 22.0).color(ACCENT));
+                ui.vertical(|ui| {
+                    let w = ui.available_width() - 170.0;
+                    ui.set_max_width(w);
+                    ui.add(Label::new(bold(if r.name.is_empty() { "Sem nome" } else { &r.name }, 17.0)).truncate());
+                    ui.label(format!("ID {}", format_id(r.id)));
+                    ui.add(Label::new(if r.known {
+                        RichText::new("Já teve uma sessão com este computador").color(GOOD)
+                    } else {
+                        RichText::new("Computador desconhecido. O nome é escolhido por quem pede.").color(LIVE)
+                    }));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(soft("Código de verificação"));
+                        ui.label(bold(&r.code, 30.0)).on_hover_text(format!("Impressão digital\n{}", r.fingerprint));
+                    });
+                });
             });
-            ui.label(soft("Tem de ser igual ao código que a outra pessoa vê."));
-            ui.separator();
-            ui.label(bold("O que autoriza", 14.5));
-            ui.add_enabled(false, Checkbox::new(&mut true, "Ver o seu ecrã"));
-            for (on, want, t) in [
-                (&mut p.control, r.want.control, "Controlar o rato e o teclado"),
-                (&mut p.files, r.want.files, "Enviar e receber ficheiros"),
-                (&mut p.chat, r.want.chat, "Trocar mensagens"),
-            ] {
-                if want {
-                    ui.checkbox(on, t);
+        });
+        ui.label(soft("Confirme por telefone que a outra pessoa vê o mesmo código. Se for diferente, recuse."));
+        ui.add_space(8.0);
+        ui.label(bold("Autorizar", 15.0));
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            permissions(ui, &mut p, r.want, false, 36.0);
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(soft(format!("Expira em {} s", r.seconds_left())));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_sized([130.0, 40.0], solid("Aceitar", FILL)).clicked() {
+                    answer = Some(Some(Perms { view: true, ..p }));
                 }
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(solid("Aceitar", ACCENT)).clicked() {
-                    answer = Some(Some(Perms { view: true, ..*p }));
-                }
-                if ui.button("Aceitar só para ver").clicked() {
-                    answer = Some(Some(Perms { view: true, control: false, files: false, chat: r.want.chat }));
-                }
-                if ui.add(solid("Recusar", DANGER)).clicked() {
+                if ui.add_sized([130.0, 40.0], Button::new("Recusar")).clicked() {
                     answer = Some(None);
                 }
             });
-            ui.label(soft(format!("Pode terminar a qualquer momento. O pedido expira em {} s.", r.seconds_left())));
         });
+        if let Some(i) = &mut self.incoming {
+            i.1 = p;
+        }
         if let Some(a) = answer {
             r.answer(a);
             if a.is_none() {
@@ -462,86 +951,111 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            ui.label(bold("Definições", 17.0));
-            ui.label("Nome deste computador");
-            ui.add(TextEdit::singleline(&mut self.draft.name).char_limit(40).desired_width(f32::INFINITY));
-            ui.label("Servidor de ligação (para usar pela Internet)");
-            ui.add(
-                TextEdit::singleline(&mut self.draft.server)
-                    .hint_text("exemplo.com ou 203.0.113.5:47112")
-                    .char_limit(200)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.label(soft("Vazio: só funciona na rede local ou por endereço IP."));
-            ui.horizontal(|ui| {
-                ui.label("Qualidade de imagem");
-                quality_box(ui, "q-cfg", &mut self.draft.quality);
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let edit = |t| TextEdit::singleline(t).margin(vec2(10.0, 6.0));
+            title(ui, "Definições");
+            card(ui, |ui| {
+                row(ui, "Nome deste computador", |ui| {
+                    field(ui, true, edit(&mut self.draft.name).char_limit(40).desired_width(240.0));
+                });
+                row(ui, "Qualidade de imagem", |ui| {
+                    quality_box(ui, "q-cfg", &mut self.draft.quality);
+                });
+                row(ui, "Tamanho máximo por ficheiro (MB)", |ui| {
+                    field(ui, true, edit(&mut self.max_mb).char_limit(7).desired_width(80.0));
+                });
+                row(ui, "Servidor de ligação", |ui| {
+                    let e = edit(&mut self.draft.server).hint_text("Nenhum").char_limit(200).desired_width(240.0);
+                    field(ui, true, e);
+                });
+                ui.label(soft("O servidor é necessário para usar pela Internet. Os dois computadores têm de indicar o mesmo."));
             });
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("Tamanho máximo por ficheiro (MB)");
-                ui.add(TextEdit::singleline(&mut self.max_mb).char_limit(7).desired_width(80.0));
-            });
-            ui.horizontal(|ui| {
-                if ui.add(solid("Guardar", ACCENT)).clicked() {
-                    self.draft.name = proto::clean_text(&self.draft.name, 40);
-                    self.draft.server = self.draft.server.trim().to_string();
-                    self.notice = Some(match self.max_mb.trim().parse::<u64>() {
-                        Ok(n) if n > 0 => {
-                            self.draft.max_file_mb = n;
-                            match self.e.set_config(self.draft.clone()) {
-                                Ok(()) => ("Definições guardadas.".into(), false),
-                                Err(_) => ("Não foi possível guardar as definições.".into(), true),
-                            }
-                        }
-                        _ => ("Indique o tamanho máximo em MB, por exemplo 2048.".into(), true),
-                    });
+                if ui.add_sized([120.0, 38.0], solid("Guardar", FILL)).clicked() {
+                    self.save();
                 }
                 if let Some((m, bad)) = &self.notice {
-                    ui.label(RichText::new(m).color(if *bad { DANGER } else { GOOD }));
+                    ui.label(RichText::new(m).color(if *bad { BAD } else { GOOD }));
                 }
             });
+        });
+    }
+
+    fn save(&mut self) {
+        self.draft.name = proto::clean_text(&self.draft.name, 40);
+        self.draft.server = self.draft.server.trim().to_string();
+        self.notice = Some(match self.max_mb.trim().parse::<u64>() {
+            Ok(n) if n > 0 => {
+                self.draft.max_file_mb = n;
+                match self.e.set_config(self.draft.clone()) {
+                    Ok(()) => ("Guardado.".into(), false),
+                    Err(_) => ("Não foi possível guardar.".into(), true),
+                }
+            }
+            _ => ("Indique o tamanho máximo em MB, por exemplo 2048.".into(), true),
         });
     }
 
     fn history(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(bold("Histórico", 17.0));
+            ui.label(bold("Histórico", 18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.history.is_empty() && ui.button("Apagar histórico").clicked() {
+                if !self.history.is_empty() && ui.button("Apagar").clicked() {
                     self.e.store.clear_history();
                     self.history.clear();
                 }
             });
         });
+        ui.add_space(6.0);
+        let w = ui.available_width();
+        let x = [8.0, w * 0.30, w * 0.48, w * 0.70, w - 8.0];
+        let l = Align2::LEFT_CENTER;
+        header(
+            ui,
+            &[("Computador", x[0], l), ("ID", x[1], l), ("Sentido", x[2], l), ("Data", x[3], l), ("Duração", x[4], Align2::RIGHT_CENTER)],
+        );
         if self.history.is_empty() {
-            ui.label(soft("Ainda não há sessões neste computador."));
+            ui.add_space(8.0);
+            ui.label(soft("Ainda não há sessões."));
+            return;
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for h in &self.history {
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(bold(format_id(h.peer), 15.0));
-                        ui.label(&h.name);
-                    });
-                    let way = if h.hosted { "Recebeu assistência" } else { "Deu assistência" };
-                    ui.label(soft(format!("{}, {}. {way}.", h.when, duration(h.seconds))));
-                    ui.label(soft(&h.result));
-                });
+                let (q, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                let p = ui.painter();
+                if r.hovered() {
+                    p.rect_filled(q, 4.0, HOVER);
+                }
+                let put = |n: usize, t: &str, f: FontId, c: Color32| {
+                    let a = if n == 4 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                    let width = if n == 4 { 90.0 } else { x[n + 1] - x[n] - 10.0 };
+                    cell(p, pos2(q.left() + x[n], q.center().y), a, t, f, c, width);
+                };
+                let f = FontId::proportional(14.0);
+                put(0, if h.name.is_empty() { "Sem nome" } else { &h.name }, semi(14.0), INK);
+                put(1, &format_id(h.peer), f.clone(), INK);
+                put(2, if h.hosted { "Acedeu a este" } else { "Acedi eu" }, f.clone(), SOFT);
+                put(3, &h.when, f.clone(), SOFT);
+                put(4, &duration(h.seconds), f, SOFT);
+                p.hline(q.x_range(), q.bottom(), Stroke::new(1.0_f32, LINE.gamma_multiply(0.6)));
+                r.on_hover_text(&h.result);
             }
         });
     }
 
     fn help(&mut self, ui: &mut Ui) {
+        title(ui, "Ajuda");
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| {
-                ui.label(bold("Ajuda", 17.0));
                 for (t, b) in [
-                    ("Receber ajuda", "Diga o seu ID a quem o vai ajudar. Quando o pedido aparecer, confirme o código por telefone e escolha o que autoriza."),
-                    ("Ajudar alguém", "Escreva o ID da outra pessoa e carregue em Conectar. Espere que ela aceite."),
+                    ("Deixar alguém aceder a este computador", "Diga-lhe o seu ID. Quando o pedido aparecer, confirme o código por telefone e escolha o que autoriza."),
+                    ("Aceder a outro computador", "Escreva o ID dele em Computadores e carregue em Ligar. A outra pessoa tem de aceitar."),
+                    ("Copiar e colar", "Durante a sessão, o texto copiado num computador pode ser colado no outro. Conteúdo marcado como secreto por gestores de palavras-passe não é enviado."),
                     ("Pela Internet", "Os dois computadores têm de usar o mesmo servidor de ligação, indicado nas Definições. Na mesma rede não é preciso servidor."),
                     ("Se não ligar", "Permita o Remote Access na firewall do Windows em redes privadas. O Windows não deixa controlar janelas de administrador."),
-                    ("Privacidade", "A sessão é cifrada entre os dois computadores. Só ficam guardados, neste computador, a data, a duração, o ID e o resultado. Pode apagá-los no Histórico."),
+                    ("Privacidade", "A sessão é cifrada entre os dois computadores. Neste computador só ficam guardados o nome, o ID e a chave pública dos computadores, e a data, a duração e o resultado das sessões. Pode apagá-los no Histórico e na Segurança."),
                 ] {
                     ui.add_space(4.0);
                     ui.label(bold(t, 14.5));
@@ -574,31 +1088,28 @@ impl App {
         let Some(l) = &mut self.live else { return };
         let s = l.s.clone();
         let p = s.perms();
-        Frame::new().fill(LIVE).inner_margin(12).corner_radius(8).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let white = |t: String| RichText::new(t).color(Color32::WHITE);
-            ui.horizontal(|ui| {
-                let state = match (p.view, p.control) {
-                    (true, true) => "A ver e a controlar",
-                    (true, false) => "A ver o seu ecrã",
-                    _ => "Ligado, sem ver o ecrã",
-                };
-                ui.vertical(|ui| {
-                    ui.label(bold(state, 15.0).color(Color32::WHITE));
-                    let name = if s.info.peer_name.is_empty() { "Sem nome" } else { &s.info.peer_name };
-                    ui.add(Label::new(white(format!("{name}, {}", format_id(s.info.peer_id))).size(13.0)).truncate());
-                });
-            });
-            ui.horizontal(|ui| {
-                if ui.add(solid("Terminar", DANGER)).clicked() {
-                    s.end("Terminou a sessão.");
-                }
-                if ui.button(if l.small { "Mais" } else { "Menos" }).clicked() {
-                    l.small = !l.small;
-                    let size = if l.small { HOST_SMALL } else { HOST_SIZE };
-                    ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size.into()));
-                }
-                ui.label(white(duration(s.started.elapsed().as_secs())));
+        let name = if s.info.peer_name.is_empty() { "Sem nome" } else { &s.info.peer_name };
+        ui.horizontal(|ui| {
+            dot(ui, if p.view { BAD } else { SOFT });
+            let state = match (p.view, p.control) {
+                (true, true) => "está a ver e a controlar",
+                (true, false) => "está a ver o seu ecrã",
+                _ => "está ligado, sem ver o ecrã",
+            };
+            ui.add(Label::new(bold(format!("{name} {state}"), 14.5)).truncate())
+                .on_hover_text(format!("ID {}", format_id(s.info.peer_id)));
+        });
+        ui.horizontal(|ui| {
+            if ui.add_sized([130.0, 34.0], solid("Terminar", DANGER)).clicked() {
+                s.end("Terminou a sessão.");
+            }
+            if ui.add_sized([76.0, 34.0], Button::new(if l.small { "Mais" } else { "Menos" })).clicked() {
+                l.small = !l.small;
+                let size = if l.small { HOST_SMALL } else { HOST_SIZE };
+                ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size.into()));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(soft(duration(s.started.elapsed().as_secs())));
             });
         });
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -606,19 +1117,14 @@ impl App {
             return;
         }
         let mut n = p;
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut n.view, "Ver ecrã");
-            ui.add_enabled(n.view, Checkbox::new(&mut n.control, "Controlar"));
-            ui.checkbox(&mut n.files, "Ficheiros");
-            ui.checkbox(&mut n.chat, "Mensagens");
+        ui.add_space(2.0);
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            permissions(ui, &mut n, Perms::ALL, true, 31.0);
         });
-        if !n.view {
-            n.control = false;
-        }
         if n != p {
             s.set_perms(n);
         }
-        ui.separator();
         l.unread = 0;
         l.side(ui, &mut pick);
         if pick {
@@ -633,10 +1139,17 @@ impl App {
         let Some(l) = &mut self.live else { return };
         let s = l.s.clone();
         let p = s.perms();
-        TopBottomPanel::top("bar").frame(Frame::new().fill(Color32::WHITE).inner_margin(8)).show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(bold(&s.info.peer_name, 15.0)).on_hover_text(format!(
-                    "{}\n{}\nCódigo {}",
+        let bar = Frame::new().fill(PANEL).inner_margin(Margin::symmetric(12, 7));
+        TopBottomPanel::top("bar").frame(bar).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let (q, r) = ui.allocate_exact_size(vec2(16.0, 30.0), Sense::hover());
+                icon(ui.painter(), q.center(), 15.0, Icon::Lock, GOOD);
+                let t =
+                    format!("Cifrada de ponta a ponta\nImpressão digital do outro computador\n{}", s.info.fingerprint);
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &t));
+                r.on_hover_text(&t);
+                ui.label(bold(&s.info.peer_name, 14.5)).on_hover_text(format!(
+                    "ID {}\n{}\nCódigo {}",
                     format_id(s.info.peer_id),
                     s.info.os,
                     s.info.code
@@ -645,33 +1158,23 @@ impl App {
                 let (c, t) = match ms {
                     0..=80 => (GOOD, "boa"),
                     81..=250 => (LIVE, "média"),
-                    _ => (DANGER, "fraca"),
+                    _ => (BAD, "fraca"),
                 };
-                dot(ui, c);
-                ui.label(soft(format!("{ms} ms"))).on_hover_text(format!("Ligação {t}"));
+                ui.label(RichText::new(format!("{ms} ms")).size(13.0).color(c)).on_hover_text(format!("Ligação {t}"));
                 ui.separator();
-                let mut on = l.control && p.control;
-                let r = ui.add_enabled(p.control, Checkbox::new(&mut on, "Controlar"));
-                if r.changed() {
-                    l.control = on;
+
+                let on = l.control && p.control;
+                let t = if on { "A controlar" } else { "Só a ver" };
+                let mut b = Button::new(RichText::new(t).color(if on { Color32::WHITE } else { INK }));
+                if on {
+                    b = b.fill(FILL);
                 }
-                r.on_disabled_hover_text("O utilizador remoto não autorizou o controlo.");
-                if s.info.monitors.len() > 1 {
-                    let old = l.monitor;
-                    ComboBox::from_id_salt("mon").selected_text(&s.info.monitors[l.monitor]).show_ui(ui, |ui| {
-                        for (i, m) in s.info.monitors.iter().enumerate() {
-                            ui.selectable_value(&mut l.monitor, i, m);
-                        }
-                    });
-                    if old != l.monitor {
-                        s.set_monitor(l.monitor);
-                    }
-                }
-                if quality_box(ui, "q", &mut l.quality) {
-                    s.set_quality(l.quality);
+                let r = ui.add_enabled(p.control, b).on_hover_text("Ligar ou desligar o seu rato e teclado");
+                if r.on_disabled_hover_text("O controlo não foi autorizado do outro lado.").clicked() {
+                    l.control = !l.control;
                 }
                 ui.add_enabled_ui(on, |ui| {
-                    ui.menu_button("Teclas", |ui| {
+                    ui.menu_button("Enviar teclas", |ui| {
                         // (tecla virtual, código físico, estendida)
                         const WIN: (u8, u8, bool) = (0x5B, 0x5B, true);
                         const ALT: (u8, u8, bool) = (0x12, 0x38, false);
@@ -691,35 +1194,59 @@ impl App {
                         }
                     });
                 });
-                if ui.button(if l.fit { "Tamanho real" } else { "Ajustar" }).clicked() {
-                    l.fit = !l.fit;
+                if s.info.monitors.len() > 1 {
+                    let old = l.monitor;
+                    ComboBox::from_id_salt("mon").selected_text(&s.info.monitors[l.monitor]).show_ui(ui, |ui| {
+                        for (i, m) in s.info.monitors.iter().enumerate() {
+                            ui.selectable_value(&mut l.monitor, i, m);
+                        }
+                    });
+                    if old != l.monitor {
+                        s.set_monitor(l.monitor);
+                    }
                 }
-                if ui.button(if l.full { "Sair de ecrã inteiro" } else { "Ecrã inteiro" }).clicked() {
-                    l.full = !l.full;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(l.full));
+                if quality_box(ui, "q", &mut l.quality) {
+                    s.set_quality(l.quality);
                 }
-                if ui.button(if l.paused { "Retomar" } else { "Pausar" }).clicked() {
-                    l.paused = !l.paused;
-                    s.set_paused(l.paused);
-                }
+                ui.menu_button("Vista", |ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button(if l.fit { "Tamanho real" } else { "Ajustar à janela" }).clicked() {
+                        l.fit = !l.fit;
+                        ui.close();
+                    }
+                    if ui.button(if l.full { "Sair de ecrã inteiro" } else { "Ecrã inteiro" }).clicked() {
+                        l.full = !l.full;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(l.full));
+                        ui.close();
+                    }
+                    if ui.button(if l.paused { "Retomar imagem" } else { "Pausar imagem" }).clicked() {
+                        l.paused = !l.paused;
+                        s.set_paused(l.paused);
+                        ui.close();
+                    }
+                });
                 let open = s.transfers().iter().filter(|t| !t.1.outgoing && t.1.state == FileState::Offered).count();
                 let t = match l.unread + open {
                     0 => "Mensagens e ficheiros".into(),
                     n => format!("Mensagens e ficheiros ({n})"),
                 };
-                if ui.selectable_label(l.panel, t).clicked() {
-                    l.panel = !l.panel;
-                }
-                if ui.add(solid("Terminar", DANGER)).clicked() {
-                    s.end("Terminou a sessão.");
-                }
+                // As ações da sessão ficam encostadas à direita.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(solid("Terminar", DANGER)).clicked() {
+                        s.end("Terminou a sessão.");
+                    }
+                    if ui.add(Button::new(t).selected(l.panel)).clicked() {
+                        l.panel = !l.panel;
+                    }
+                });
             });
         });
         if l.panel {
             l.unread = 0;
-            SidePanel::right("side").default_width(300.0).min_width(240.0).show(ctx, |ui| l.side(ui, &mut pick));
+            let f = Frame::new().fill(BG).inner_margin(12);
+            SidePanel::right("side").default_width(310.0).min_width(240.0).frame(f).show(ctx, |ui| l.side(ui, &mut pick));
         }
-        let back = Frame::new().fill(Color32::from_rgb(32, 38, 43));
+        let back = Frame::new().fill(Color32::from_rgb(10, 11, 13));
         CentralPanel::default().frame(back).show(ctx, |ui| l.screen(ui, p));
         ctx.request_repaint_after(Duration::from_secs(1));
         if pick {
@@ -874,9 +1401,9 @@ impl Live {
         ScrollArea::vertical().id_salt("chat").max_height(room).min_scrolled_height(room).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             for (mine, t) in &self.chat {
                 let (fill, side) =
-                    if *mine { (Color32::from_rgb(214, 232, 233), Align::Max) } else { (Color32::WHITE, Align::Min) };
+                    if *mine { (Color32::from_rgb(38, 79, 160), Align::Max) } else { (GREY, Align::Min) };
                 ui.with_layout(Layout::top_down(side), |ui| {
-                    Frame::new().fill(fill).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    Frame::new().fill(fill).corner_radius(6).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
                         ui.set_max_width(ui.available_width() * 0.85);
                         ui.label(t);
                     });
@@ -889,7 +1416,7 @@ impl Live {
             .margin(vec2(8.0, 7.0))
             .char_limit(MAX_CHAT)
             .desired_width(f32::INFINITY);
-        let r = ui.add_enabled(p.chat, edit);
+        let r = field(ui, p.chat, edit);
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.draft.trim().is_empty() {
             let t = std::mem::take(&mut self.draft);
             self.s.chat(&t);
@@ -908,7 +1435,7 @@ impl Live {
                 }
                 FileState::Offered => {
                     ui.label(soft(bytes(t.size)));
-                    if ui.add(solid("Aceitar", ACCENT)).clicked() {
+                    if ui.add(solid("Aceitar", FILL)).clicked() {
                         if let Err(m) = self.s.accept_file(id) {
                             self.chat.push((false, format!("[aviso] {m}")));
                         }
@@ -916,7 +1443,7 @@ impl Live {
                 }
                 FileState::Active => {
                     let f = t.done as f32 / t.size.max(1) as f32;
-                    ui.add(ProgressBar::new(f).desired_width(100.0).fill(ACCENT).show_percentage());
+                    ui.add(ProgressBar::new(f).desired_width(100.0).fill(FILL).show_percentage());
                     ui.label(soft(format!("{}/s", bytes(t.speed))));
                 }
                 FileState::Done if t.outgoing => {
@@ -934,7 +1461,7 @@ impl Live {
                     ui.label(soft("Cancelado"));
                 }
                 FileState::Failed => {
-                    ui.label(RichText::new("Falhou").color(DANGER));
+                    ui.label(RichText::new("Falhou").color(BAD));
                 }
             }
             if matches!(t.state, FileState::Offered | FileState::Active) {
@@ -962,45 +1489,40 @@ impl eframe::App for App {
         match self.live.as_ref().map(|l| l.s.info.host) {
             Some(false) => return self.viewing(ctx),
             Some(true) => {
-                let f = Frame::new().fill(BG).inner_margin(8);
+                let f = Frame::new().fill(BG).inner_margin(12);
                 CentralPanel::default().frame(f).show(ctx, |ui| self.hosting(ui));
                 return;
             }
             None => {}
         }
-        TopBottomPanel::top("nav").frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 10))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let old = self.page;
-                for (p, t) in [
-                    (Page::Home, "Ligação"),
-                    (Page::History, "Histórico"),
-                    (Page::Settings, "Definições"),
-                    (Page::Help, "Ajuda"),
-                ] {
-                    ui.selectable_value(&mut self.page, p, t);
-                }
-                if old != self.page {
-                    self.notice = None;
-                    if self.page == Page::History {
-                        self.history = self.e.store.history();
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(soft(concat!("v", env!("CARGO_PKG_VERSION"))));
-                });
-            });
-        });
-        let f = Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 4));
-        CentralPanel::default().frame(f).show(ctx, |ui| {
+        if self.incoming.is_none() {
+            self.nav(ctx);
+        }
+        CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(28, 20))).show(ctx, |ui| {
+            // Textos longos não ocupam a janela toda, para se lerem bem.
+            let mut area = ui.max_rect();
+            let wide = matches!(self.page, Page::Home | Page::History);
+            let max = if self.incoming.is_some() { 560.0 } else if wide { 1100.0 } else { 720.0 };
             if self.incoming.is_some() {
-                return self.consent(ui);
+                area = area.shrink2(vec2(((area.width() - max) / 2.0).max(0.0), 0.0));
+            } else {
+                area.set_width(area.width().min(max));
             }
-            match self.page {
-                Page::Home => self.home(ui),
-                Page::Settings => self.settings(ui),
-                Page::History => self.history(ui),
-                Page::Help => self.help(ui),
-            }
+            ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+                if self.incoming.is_some() {
+                    return self.consent(ui);
+                }
+                if let Some((m, bad)) = self.notice.clone().filter(|_| !matches!(self.page, Page::Home | Page::Settings)) {
+                    card(ui, |ui| ui.label(RichText::new(m).color(if bad { BAD } else { INK })));
+                }
+                match self.page {
+                    Page::Home => self.home(ui),
+                    Page::Security => self.security(ui),
+                    Page::Settings => self.settings(ui),
+                    Page::History => self.history(ui),
+                    Page::Help => self.help(ui),
+                }
+            });
         });
     }
 

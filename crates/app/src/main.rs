@@ -14,7 +14,7 @@ fn main() -> eframe::Result {
             .with_title("Remote Access")
             .with_icon(icon())
             .with_inner_size(ui::HOME_SIZE)
-            .with_min_inner_size([340.0, 200.0]),
+            .with_min_inner_size(ui::HOME_MIN),
         centered: true,
         // Só 2D: sem profundidade nem multiamostragem, para gastar menos memória.
         multisampling: 0,
@@ -46,24 +46,24 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Dois ecrãs sobrepostos, desenhados em código para não carregar imagens.
+/// Um ecrã aceso, desenhado em código para não carregar imagens.
 fn icon() -> egui::IconData {
-    const N: i32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let inside = |l: i32, t: i32, r: i32, b: i32| x >= l && x < r && y >= t && y < b;
-            let c: [u8; 4] = if inside(26, 28, 58, 52) {
-                if inside(30, 32, 54, 48) { [255, 255, 255, 255] } else { [13, 92, 99, 255] }
-            } else if inside(22, 24, 62, 56) {
-                [0; 4]
-            } else if inside(6, 10, 44, 40) {
-                if inside(10, 14, 40, 36) { [214, 232, 233, 255] } else { [27, 38, 49, 255] }
-            } else {
-                [0; 4]
-            };
-            rgba.extend(c);
-        }
+    const N: usize = 64;
+    // Distância à borda de um retângulo de cantos redondos (negativa por dentro).
+    let edge = |x: f32, y: f32, cx: f32, cy: f32, w: f32, h: f32, r: f32| {
+        let (dx, dy) = ((x - cx).abs() - w / 2.0 + r, (y - cy).abs() - h / 2.0 + r);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+    };
+    let mut rgba = Vec::with_capacity(N * N * 4);
+    for n in 0..N * N {
+        let (x, y) = ((n % N) as f32 + 0.5, (n / N) as f32 + 0.5);
+        let frame = edge(x, y, 32.0, 27.0, 60.0, 42.0, 9.0);
+        let foot = edge(x, y, 32.0, 56.0, 28.0, 5.0, 2.5).min(edge(x, y, 32.0, 51.0, 9.0, 10.0, 0.0));
+        let k = ((x + y) / 96.0).min(1.0);
+        let lit = [64.0 + 190.0 * k * k, 78.0 + 30.0 * k, 226.0 - 90.0 * k];
+        let c = if frame < -3.5 { lit } else if frame < 0.5 { [22.0, 22.0, 25.0] } else { [140.0, 141.0, 150.0] };
+        let alpha = (0.5 - frame.min(foot)).clamp(0.0, 1.0) * 255.0;
+        rgba.extend([c[0] as u8, c[1] as u8, c[2] as u8, alpha as u8]);
     }
     egui::IconData { rgba, width: N as u32, height: N as u32 }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Permissões separadas (SEG-03). Quem decide é sempre o computador remoto.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -9,16 +9,19 @@ pub struct Perms {
     pub control: bool,
     pub files: bool,
     pub chat: bool,
+    /// Texto copiado num lado pode ser colado no outro.
+    pub clipboard: bool,
 }
 
 impl Perms {
-    pub const ALL: Perms = Perms { view: true, control: true, files: true, chat: true };
+    pub const ALL: Perms = Perms { view: true, control: true, files: true, chat: true, clipboard: true };
     pub fn and(self, o: Perms) -> Perms {
         Perms {
             view: self.view && o.view,
             control: self.control && o.control,
             files: self.files && o.files,
             chat: self.chat && o.chat,
+            clipboard: self.clipboard && o.clipboard,
         }
     }
 }
@@ -85,6 +88,7 @@ pub enum Msg {
     Cursor(Option<(u16, u16)>),
     Input(Input),
     Chat(String),
+    Clipboard(String),
     FileOffer { id: u32, name: String, size: u64 },
     FileAccept(u32),
     FileCancel(u32),

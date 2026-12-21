@@ -16,7 +16,18 @@ static INJECTED: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 
 /// Regista em vez de mexer no rato de quem corre os testes.
 struct Recorder;
+
+/// (texto a «copiar» no técnico, textos recebidos), em vez da área de transferência real.
+static COPY: Mutex<Option<String>> = Mutex::new(None);
+static PASTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 impl Injector for Recorder {
+    fn copied(&mut self, host: bool) -> Option<String> {
+        if host { None } else { COPY.lock().unwrap().take() }
+    }
+    fn paste(&mut self, t: &str) {
+        PASTED.lock().unwrap().push(t.into());
+    }
     fn inject(&mut self, i: Input, _: &Monitor) {
         INJECTED.lock().unwrap().push(i);
     }
@@ -28,7 +39,7 @@ struct Node {
     dir: PathBuf,
 }
 
-const VIEW: Perms = Perms { view: true, control: false, files: false, chat: false };
+const VIEW: Perms = Perms { view: true, control: false, files: false, chat: false, clipboard: false };
 
 fn node(server: &str) -> Node {
     // Ocupa a porta de descoberta para que o relay seja mesmo usado.
@@ -150,7 +161,7 @@ fn direct_session_chat_and_end() {
 fn relay_session_by_id() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = l.local_addr().unwrap().to_string();
-    std::thread::spawn(move || remote_access_server::serve(l));
+    std::thread::spawn(move || remote_access_server::serve(l, Identity::generate()));
     let (host, tech) = (node(&server), node(&server));
     for n in [&host, &tech] {
         n.wait("online", |e| matches!(e, Event::Online(Online::Yes)).then_some(()));
@@ -187,6 +198,94 @@ fn refusal_cancel_and_lockout() {
     assert!(tech.failed().contains("deste computador"));
 }
 
+/// Cancelar um pedido que já espera há algum tempo liberta logo os dois lados.
+#[test]
+fn late_cancel_frees_both_sides() {
+    let (host, tech) = (node(""), node(""));
+    // 4,5 s: passa por, pelo menos, um sinal de vida (3 s) antes de cancelar.
+    for wait in [4500, 0] {
+        tech.e.connect(&host.addr());
+        host.incoming();
+        tech.code();
+        std::thread::sleep(Duration::from_millis(wait));
+        let t = Instant::now();
+        tech.e.cancel();
+        host.wait("cancelado", |e| matches!(e, Event::IncomingGone).then_some(()));
+        join(&host, &tech, &host.addr(), VIEW).1.end("fim");
+        assert!(t.elapsed() < Duration::from_secs(3), "demorou {:?}", t.elapsed());
+        host.ended();
+        tech.ended();
+    }
+}
+
+/// Uma chave diferente da memorizada é recusada, no servidor e entre computadores.
+#[test]
+fn changed_keys_are_rejected() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || remote_access_server::serve(l, Identity::generate()));
+    let n = node(&server);
+    n.wait("online", |e| matches!(e, Event::Online(Online::Yes)).then_some(()));
+    // Finge que antes se conhecia outra chave e obriga a ligar de novo.
+    n.e.store.remember_server(&server, b"outra").unwrap();
+    n.e.connect("999999999");
+    assert!(n.failed().contains("identidade do servidor mudou"));
+    assert!(n.e.changed_server().is_some());
+    n.e.trust_changed_server().unwrap();
+    n.wait("online de novo", |e| matches!(e, Event::Online(Online::Yes)).then_some(()));
+
+    let (host, tech) = (node(""), node(""));
+    tech.e.connect(&host.addr());
+    let r = host.incoming();
+    assert!(!r.known);
+    r.answer(Some(VIEW));
+    host.started();
+    tech.started().end("fim");
+    host.ended();
+    tech.ended();
+    tech.e.connect(&host.addr());
+    let r = host.incoming();
+    assert!(r.known, "o segundo pedido é de um computador conhecido");
+    r.answer(None);
+    tech.failed();
+
+    host.e.store.remember_peer(tech.e.id(), b"outra").unwrap();
+    tech.e.connect(&host.addr());
+    assert!(tech.failed().contains("recusado"));
+    assert!(!host.rx.try_iter().any(|e| matches!(e, Event::Incoming(_))), "nem chega a incomodar");
+    tech.e.store.remember_peer(host.e.id(), b"outra").unwrap();
+    tech.e.connect(&host.addr());
+    assert!(tech.failed().contains("não é a que já conhecia"));
+}
+
+/// Copiar e colar só passa com autorização, e os pedidos podem ser desligados.
+#[test]
+fn clipboard_and_request_switch() {
+    let (host, tech) = (node(""), node(""));
+    let mut c = host.e.config();
+    c.accept_requests = false;
+    host.e.set_config(c.clone()).unwrap();
+    tech.e.connect(&host.addr());
+    assert!(tech.failed().contains("recusado"));
+    assert!(!host.rx.try_iter().any(|e| matches!(e, Event::Incoming(_))));
+    c.accept_requests = true;
+    host.e.set_config(c).unwrap();
+
+    let (hs, ts) = join(&host, &tech, &host.addr(), Perms { clipboard: true, ..VIEW });
+    let send = |t: &str| {
+        *COPY.lock().unwrap() = Some(t.into());
+        until("copiar", || COPY.lock().unwrap().is_none());
+    };
+    send("um\ndois");
+    until("colar", || PASTED.lock().unwrap().iter().any(|t| t == "um\ndois"));
+    hs.set_perms(VIEW);
+    until("revogar", || !ts.perms().clipboard);
+    send("segredo");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!PASTED.lock().unwrap().iter().any(|t| t == "segredo"));
+    ts.end("fim");
+}
+
 /// Cliente que ignora a nossa aplicação e envia o que quer.
 #[test]
 fn hostile_client_cannot_exceed_permissions() {
@@ -201,6 +300,7 @@ fn hostile_client_cannot_exceed_permissions() {
     let key = |down| Msg::Input(Input::Key { vk: 65, scan: 30, ext: false, down });
     c.writer.send(&key(true)).unwrap();
     c.writer.send(&Msg::Chat("não autorizado".into())).unwrap();
+    c.writer.send(&Msg::Clipboard("não autorizado".into())).unwrap();
     c.writer.send(&Msg::FileOffer { id: 0, name: "a.exe".into(), size: 5 }).unwrap();
     // A recusa do ficheiro prova que tudo o que veio antes já foi tratado.
     loop {
@@ -212,6 +312,7 @@ fn hostile_client_cannot_exceed_permissions() {
     }
     assert!(INJECTED.lock().unwrap().is_empty());
     assert!(hs.transfers().is_empty());
+    assert!(!PASTED.lock().unwrap().iter().any(|t| t == "não autorizado"));
 
     hs.set_perms(Perms { control: true, ..VIEW });
     c.writer.send(&key(true)).unwrap();
